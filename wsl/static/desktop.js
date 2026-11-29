@@ -1,0 +1,2890 @@
+// Agent Deck Desktop - extras injected into the agent-deck web UI by adk_proxy.py.
+//  1. "並排" (split) button next to Terminal | Chat: terminal and the markdown chat side by side,
+//     with a draggable divider.
+//  2. Command channel: the Windows tray app asks this window to open a session
+//     (clicking a "waiting" notification) -> switch to it without reloading.
+//  3. Small hints, e.g. how to turn on the Chat view when recall is off.
+//  4. REMOTES in the sidebar with a terminal (SSH) and Chat for remote sessions.
+//  5. Keyboard session switcher (Alt+`), Alt+W, Alt+1/2/3.
+//  6. 成品 panel: preview files the agent produced (Ctrl+click in a terminal, Alt+O).
+// Everything degrades quietly: if agent-deck's markup changes, the page works as before.
+(function () {
+  'use strict'
+  if (window.__adkDesktop) return
+  window.__adkDesktop = true
+
+  var root = document.documentElement
+  // our version = the ?v= of the script tag the proxy injected (the Windows package's VERSION file)
+  var VERSION = (function () {
+    try {
+      var m = (document.currentScript && document.currentScript.src || '').match(/[?&]v=([^&#]+)/)
+      return m ? decodeURIComponent(m[1]) : 'dev'
+    } catch (e) { return 'dev' }
+  })()
+  var serverVersion = VERSION
+  root.classList.add('adk-desktop')
+
+  function lsGet(key, fallback) {
+    try { var v = localStorage.getItem(key); return v === null ? fallback : v } catch (e) { return fallback }
+  }
+  function lsSet(key, value) {
+    try { localStorage.setItem(key, value) } catch (e) { /* private mode etc. */ }
+  }
+
+  // ------------------------------------------------------------------ split view
+  var SPLIT_KEY = 'adk.split'
+  var RATIO_KEY = 'adk.splitRatio'
+
+  function splitOn() { return lsGet(SPLIT_KEY, '0') === '1' }
+
+  function applyRatio(r) {
+    r = Math.min(0.8, Math.max(0.2, Number(r) || 0.5))
+    root.style.setProperty('--adk-split-cols',
+      'minmax(0, ' + r.toFixed(3) + 'fr) minmax(0, ' + (1 - r).toFixed(3) + 'fr)')
+    return r
+  }
+
+  function nativeButtons(group) {
+    return Array.prototype.filter.call(group.querySelectorAll('button'), function (b) {
+      return !b.classList.contains('adk-split-btn')
+    })
+  }
+
+  function chatButton(group) {
+    return nativeButtons(group).filter(function (b) { return /chat/i.test(b.textContent || '') })[0]
+  }
+
+  function syncButtons() {
+    var on = splitOn()
+    root.classList.toggle('adk-split', on)
+    var groups = document.querySelectorAll('.session-view-toggle')
+    for (var i = 0; i < groups.length; i++) {
+      var btn = groups[i].querySelector('.adk-split-btn')
+      var chat = chatButton(groups[i])
+      var want = (on && !!chat && chat.getAttribute('aria-pressed') === 'true') ? 'true' : 'false'
+      // only touch the attribute when it changes, or the MutationObserver would loop
+      if (btn && btn.getAttribute('aria-pressed') !== want) btn.setAttribute('aria-pressed', want)
+    }
+  }
+
+  function setSplit(on) {
+    lsSet(SPLIT_KEY, on ? '1' : '0')
+    syncButtons()
+    // let xterm re-measure once the layout settled
+    setTimeout(function () { window.dispatchEvent(new Event('resize')) }, 60)
+  }
+
+  function enhanceToggle(group) {
+    if (group.querySelector('.adk-split-btn')) return
+    if (!chatButton(group)) return
+    var btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'adk-split-btn'
+    btn.textContent = '並排'
+    btn.title = 'Terminal 與 Chat（Markdown）並排顯示，中間的分隔線可以拖曳'
+    btn.setAttribute('aria-pressed', 'false')
+    btn.addEventListener('click', function (e) {
+      e.preventDefault()
+      var chat = chatButton(group)
+      if (chat && chat.getAttribute('aria-pressed') !== 'true') chat.click()
+      setSplit(true)
+    })
+    group.appendChild(btn)
+    if (!group.__adkListening) {
+      group.__adkListening = true
+      // Terminal / Chat chosen directly -> leave split mode
+      group.addEventListener('click', function (e) {
+        var b = e.target && e.target.closest && e.target.closest('button')
+        if (b && !b.classList.contains('adk-split-btn')) setSplit(false)
+      }, true)
+    }
+    syncButtons()
+  }
+
+  // draggable divider: the chat pane's left edge
+  var drag = null
+  function chatPane() {
+    var remote = document.querySelector('.adk-remote-view .adk-rv-panes[data-mode="split"] > .adk-rv-chat')
+    if (remote) return remote
+    return root.classList.contains('adk-split') ? document.querySelector('.term-wrap > .session-chat') : null
+  }
+  function nearDivider(e) {
+    var chat = chatPane()
+    if (!chat) return null
+    var r = chat.getBoundingClientRect()
+    if (e.clientY < r.top || e.clientY > r.bottom) return null
+    return Math.abs(e.clientX - r.left) <= 7 ? chat : null
+  }
+  document.addEventListener('pointermove', function (e) {
+    if (drag) {
+      var ratio = (e.clientX - drag.left) / drag.width
+      drag.ratio = applyRatio(ratio)
+      e.preventDefault()
+      return
+    }
+    root.classList.toggle('adk-resize-hover', !!nearDivider(e))
+  }, true)
+  document.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return
+    var chat = nearDivider(e)
+    if (!chat) return
+    var wrap = chat.parentElement.getBoundingClientRect()
+    drag = { left: wrap.left, width: wrap.width, ratio: null }
+    root.classList.add('adk-resizing')
+    e.preventDefault()
+    e.stopPropagation()
+  }, true)
+  function endDrag() {
+    if (!drag) return
+    if (drag.ratio !== null) lsSet(RATIO_KEY, String(drag.ratio))
+    drag = null
+    root.classList.remove('adk-resizing')
+    window.dispatchEvent(new Event('resize'))
+  }
+  document.addEventListener('pointerup', endDrag, true)
+  window.addEventListener('blur', endDrag)
+
+  // ------------------------------------------------------------------ hints
+  function addHints() {
+    var notes = document.querySelectorAll('.session-chat > p[role="status"]')
+    for (var i = 0; i < notes.length; i++) {
+      var p = notes[i]
+      var next = p.nextElementSibling
+      if (next && next.classList.contains('adk-hint')) continue
+      if (!/recall/i.test(p.textContent || '')) continue
+      var hint = document.createElement('p')
+      hint.className = 'adk-hint'
+      hint.textContent = p.closest('.adk-remote-view')
+        ? '遠端 session 的 Chat 需要「本機」和「這台 server」兩邊都開啟 recall：在 Windows 系統匣的 Agent Deck 圖示按右鍵 →「啟用 Chat 檢視（recall）…」→ 選【是】（本機＋遠端 server）。完成後視窗會自動重新整理。'
+        : 'Chat 檢視需要開啟 agent-deck 的 recall：在 Windows 系統匣的 Agent Deck 圖示按右鍵 →「啟用 Chat 檢視（recall）…」。完成後視窗會自動重新整理。'
+      p.parentNode.insertBefore(hint, p.nextSibling)
+    }
+  }
+
+  // ------------------------------------------------------------------ layout fix: Command Center input bar
+  // agent-deck pins it to the whole window bottom (left/right/bottom 0), so it covers the sidebar's
+  // last rows and the status bar. Keep it inside the main column instead (desktop.css uses these).
+  var layoutObserver = null
+  function setVar(name, value) {
+    if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
+  }
+  function layoutVars() {
+    var main = document.querySelector('.app .main')
+    if (!main) return
+    var r = main.getBoundingClientRect()
+    var foot = document.querySelector('.app .footer')
+    setVar('--adk-main-left', Math.round(r.left) + 'px')
+    setVar('--adk-main-right', Math.max(0, Math.round(document.documentElement.clientWidth - r.right)) + 'px')
+    setVar('--adk-foot-h', (foot ? Math.round(foot.getBoundingClientRect().height) : 0) + 'px')
+  }
+  function watchLayout() {
+    var main = document.querySelector('.app .main')
+    if (!main) return
+    if (layoutObserver && layoutObserver.__main === main) return
+    if (layoutObserver) layoutObserver.disconnect()
+    layoutObserver = new ResizeObserver(layoutVars)
+    layoutObserver.__main = main
+    layoutObserver.observe(main)
+    var foot = document.querySelector('.app .footer')
+    if (foot) layoutObserver.observe(foot)
+    layoutVars()
+  }
+  window.addEventListener('resize', layoutVars)
+
+  // ------------------------------------------------------------------ version badge (bottom bar)
+  function versionBadge() {
+    var footer = document.querySelector('.app .footer')
+    if (!footer) return
+    var badge = footer.querySelector(':scope > .adk-ver')
+    var apBtn = footer.querySelector(':scope > .adk-ap-btn')
+    if (!apBtn && window.__adkAppearance) {
+      apBtn = document.createElement('button')
+      apBtn.type = 'button'
+      apBtn.className = 'fkbd adk-ap-btn'
+      apBtn.textContent = 'Aa 外觀'
+      apBtn.title = '字型、字體大小、主題、終端機配色（Alt+,）'
+      apBtn.addEventListener('click', function () { if (typeof apToggle === 'function') apToggle() })
+    }
+    if (!badge) {
+      badge = document.createElement('span')
+      badge.className = 'fkbd adk-ver'
+    }
+    if (apBtn && (apBtn.parentNode !== footer || apBtn.nextElementSibling !== badge)) footer.appendChild(apBtn)
+    if (footer.lastElementChild !== badge) footer.appendChild(badge)
+    var stale = serverVersion !== VERSION
+    var text = stale ? 'desktop v' + VERSION + ' → v' + serverVersion + '（按 F5）' : 'desktop v' + VERSION
+    if (badge.textContent !== text) badge.textContent = text
+    var title = 'Agent Deck Desktop 畫面增強 v' + VERSION + (stale ? '；伺服器端已更新為 v' + serverVersion + '，重新整理即可套用' : '')
+    if (badge.title !== title) badge.title = title
+    badge.classList.toggle('adk-stale', stale)
+  }
+
+  // ------------------------------------------------------------------ watch the DOM
+  var scheduled = false
+  function scan() {
+    scheduled = false
+    var groups = document.querySelectorAll('.session-view-toggle')
+    for (var i = 0; i < groups.length; i++) enhanceToggle(groups[i])
+    syncButtons()
+    addHints()
+    if (typeof scanRemotes === 'function') scanRemotes()
+    if (typeof pvScan === 'function') pvScan()
+    if (typeof tagTabs === 'function') { tagTabs(); tbScanChat(); if (us.chip && !us.chip.parentNode) usRender() }
+    versionBadge()
+    watchLayout()
+  }
+  new MutationObserver(function () {
+    if (!scheduled) { scheduled = true; requestAnimationFrame(scan) }
+  }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-pressed'] })
+
+  applyRatio(lsGet(RATIO_KEY, '0.5'))
+  root.classList.toggle('adk-split', splitOn())
+
+  // ------------------------------------------------------------------ remote sessions (other servers)
+  // agent-deck's web sidebar lists local sessions only; remotes appear just as Fleet cards.
+  // Add a REMOTES section to the sidebar (from /api/remotes) and a read-only Chat view for a
+  // remote session (agent-deck's own SessionChat on /api/remotes/<name>/sessions/<id>/timeline).
+  var REMOTES_OPEN_KEY = 'adk.remotesOpen'
+  var REMOTE_VIEW_KEY = 'adk.remoteView'
+  var remotes = { data: null, timer: null, error: '' }
+  var remoteView = null          // { name, id } while a remote session is shown
+  var chat = { mods: null, key: '', body: null }
+  var openState = {}
+  try { openState = JSON.parse(lsGet(REMOTES_OPEN_KEY, '{}')) || {} } catch (e) { openState = {} }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag)
+    if (cls) e.className = cls
+    if (text !== undefined && text !== null) e.textContent = text
+    return e
+  }
+  function isOpen(key) { return openState[key] !== false }
+  function toggleOpen(key) {
+    openState[key] = !isOpen(key)
+    lsSet(REMOTES_OPEN_KEY, JSON.stringify(openState))
+    renderRemotes()
+  }
+  function liveSessions(r) {
+    return (r && Array.isArray(r.sessions) ? r.sessions : []).filter(function (s) { return s && !s.archived })
+  }
+  function findRemote(name, id) {
+    var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+    for (var i = 0; i < rs.length; i++) {
+      if (rs[i].name !== name) continue
+      var ss = liveSessions(rs[i])
+      for (var j = 0; j < ss.length; j++) if (ss[j].id === id) return { remote: rs[i], session: ss[j] }
+      return { remote: rs[i], session: null }
+    }
+    return null
+  }
+
+  function loadRemotes() {
+    clearTimeout(remotes.timer)
+    fetch('/api/remotes', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) {
+        // 404 = agent-deck too old for remotes, 503 = no remote configured: stay quiet
+        remotes.error = (r.ok || r.status === 404 || r.status === 503) ? '' : 'HTTP ' + r.status
+        return r.ok ? r.json() : null
+      })
+      .then(function (d) { if (d || !remotes.error) remotes.data = d })
+      .catch(function (e) { remotes.error = String(e && e.message || e) })
+      .then(function () {
+        renderRemotes()
+        if (remoteView) updateRemoteView()
+        remotes.timer = setTimeout(loadRemotes, document.visibilityState === 'visible' ? 10000 : 30000)
+      })
+  }
+
+  function groupHead(key, depth, name, badge, extra) {
+    var h = el('div', 'side-group-head adk-rhead')
+    h.style.setProperty('--depth', String(depth))
+    var chev = el('button', 'chev', isOpen(key) ? '▾' : '▸')
+    chev.type = 'button'
+    h.appendChild(chev)
+    h.appendChild(el('span', 'name', name))
+    if (extra) h.appendChild(extra)
+    h.appendChild(el('span', 'badge', badge))
+    h.addEventListener('click', function (e) { e.stopPropagation(); toggleOpen(key) })
+    return h
+  }
+
+  function sessionRow(r, s, depth) {
+    var sel = remoteView && remoteView.name === r.name && remoteView.id === s.id
+    var row = el('div', 'sess adk-rsess' + (sel ? ' sel' : ''))
+    row.style.setProperty('--depth', String(Math.max(0, depth - 1)))
+    row.title = r.name + (s.path ? ' · ' + s.path : '')
+    row.appendChild(el('span', 'sig', '›'))
+    var line = el('div', 'titleline')
+    var dot = el('span', 'dot ' + (s.status || 'idle'))
+    dot.style.width = '7px'
+    dot.style.height = '7px'
+    line.appendChild(dot)
+    line.appendChild(el('span', 'tt', s.title || s.id))
+    row.appendChild(line)
+    var meta = el('div', 'meta')
+    if (s.tool) meta.appendChild(el('span', 'tag', s.tool))
+    row.appendChild(meta)
+    row.addEventListener('click', function (e) { e.stopPropagation(); openRemote(r.name, s.id) })
+    return row
+  }
+
+  function sideFilter() {
+    var input = document.querySelector('.sidebar .side-filter input')
+    return input ? (input.value || '').trim().toLowerCase() : ''
+  }
+
+  function renderRemotes() {
+    var list = document.querySelector('.sidebar .side-list')
+    if (!list) return
+    var sec = list.querySelector(':scope > .adk-remotes')
+    var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+    if (!rs.length && remotes.error) {
+      if (!sec) sec = el('div', 'adk-remotes')
+      if (list.lastElementChild !== sec) list.appendChild(sec)
+      var errFrag = document.createDocumentFragment()
+      errFrag.appendChild(groupHead('remotes', 0, 'REMOTES', ''))
+      errFrag.appendChild(el('div', 'adk-rempty', '無法讀取遠端清單（' + remotes.error + '），請按 F5 重新整理'))
+      sec.replaceChildren(errFrag)
+      return
+    }
+    if (!rs.length) { if (sec) sec.remove(); return }
+    if (!sec) sec = el('div', 'adk-remotes')
+    if (list.lastElementChild !== sec) list.appendChild(sec)   // stay below the local groups
+
+    var filter = sideFilter()
+    var frag = document.createDocumentFragment()
+    var total = 0
+    rs.forEach(function (r) { total += liveSessions(r).length })
+    frag.appendChild(groupHead('remotes', 0, 'REMOTES', '(' + total + ')'))
+    if (isOpen('remotes')) {
+      rs.forEach(function (r) {
+        var ss = liveSessions(r)
+        if (filter) {
+          ss = ss.filter(function (s) {
+            return ((s.title || '') + ' ' + (s.group || '') + ' ' + (s.tool || '')).toLowerCase().indexOf(filter) >= 0
+          })
+        }
+        var info = el('span', 'adk-rstate ' + (r.online ? 'online' : 'offline'),
+          r.stale ? 'stale' : r.online ? (r.latencyMs ? r.latencyMs + 'ms' : 'online') : 'offline')
+        var waiting = ss.filter(function (s) { return s.status === 'waiting' }).length
+        var extra = el('span', 'adk-rextra')
+        extra.appendChild(info)
+        if (waiting) extra.appendChild(el('span', 'adk-rwait', '◐ ' + waiting))
+        var key = 'r:' + r.name
+        frag.appendChild(groupHead(key, 1, r.name, '(' + ss.length + ')', extra))
+        if (!isOpen(key)) return
+        if (!ss.length) {
+          frag.appendChild(el('div', 'adk-rempty', r.online ? (filter ? '（沒有符合的 session）' : '（沒有 session）') : '無法連線' + (r.issue ? '：' + r.issue : '')))
+          return
+        }
+        var groups = []
+        var byGroup = {}
+        ss.forEach(function (s) {
+          var g = s.group || 'default'
+          if (!byGroup[g]) { byGroup[g] = []; groups.push(g) }
+          byGroup[g].push(s)
+        })
+        if (groups.length === 1) {
+          ss.forEach(function (s) { frag.appendChild(sessionRow(r, s, 2)) })
+        } else {
+          groups.forEach(function (g) {
+            var gkey = key + '/' + g
+            frag.appendChild(groupHead(gkey, 2, g, '(' + byGroup[g].length + ')'))
+            if (isOpen(gkey)) byGroup[g].forEach(function (s) { frag.appendChild(sessionRow(r, s, 3)) })
+          })
+        }
+      })
+    }
+    sec.replaceChildren(frag)
+  }
+
+  // ---- the remote session view (covers the main pane): Terminal | Chat | 並排
+  // Terminal = `agent-deck remote attach` over SSH, run by adk_proxy.py (/__adk/term) and shown with
+  // the xterm.js that agent-deck already ships. Chat = agent-deck's own SessionChat on the remote timeline.
+  var REMOTE_MODE_KEY = 'adk.remoteMode'
+  var REMOTE_MODES = [['terminal', 'Terminal'], ['chat', 'Chat'], ['split', '並排']]
+  var rterm = { key: '', name: '', id: '', el: null, term: null, fit: null, ws: null, ro: null, closed: false, mods: null, cols: 0, rows: 0 }
+  var textEncoder = new TextEncoder()
+
+  function remoteMode() {
+    var m = lsGet(REMOTE_MODE_KEY, 'terminal')
+    return (m === 'chat' || m === 'split') ? m : 'terminal'
+  }
+
+  function copyText(text, btn) {
+    var done = function () { var t = btn.textContent; btn.textContent = '已複製'; setTimeout(function () { btn.textContent = t }, 1200) }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () {})
+  }
+
+  function attachCommand(name, title) {
+    return 'agent-deck remote attach ' + name + ' "' + String(title || '').replace(/(["\\$`])/g, '\\$1') + '"'
+  }
+
+  function ensureView() {
+    var main = document.querySelector('.app .main')
+    if (!main) return null
+    var view = main.querySelector(':scope > .adk-remote-view')
+    if (view) return view
+    view = el('div', 'adk-remote-view')
+    var head = el('div', 'work-head adk-rv-head')
+    var path = el('div', 'path')
+    path.appendChild(el('span', 'kind adk-rv-kind', 'REMOTE'))
+    path.appendChild(el('span', 'seg adk-rv-server'))
+    path.appendChild(el('span', 'seg adk-rv-group'))
+    path.appendChild(el('span', 'cur adk-rv-title'))
+    head.appendChild(path)
+    var chip = el('span', 'status-chip adk-rv-status')
+    chip.appendChild(el('span', 'd'))
+    chip.appendChild(el('span', 'adk-rv-status-text'))
+    head.appendChild(chip)
+    head.appendChild(el('div', 'adk-rv-fill'))
+    var copy = el('button', 'adk-rv-btn', '複製 attach 指令')
+    copy.type = 'button'
+    copy.title = '在 WSL 終端機貼上執行，也能接到這個遠端 session'
+    copy.addEventListener('click', function () {
+      var f = remoteView && findRemote(remoteView.name, remoteView.id)
+      if (f && f.session) copyText(attachCommand(f.remote.name, f.session.title || f.session.id), copy)
+    })
+    head.appendChild(copy)
+    var close = el('button', 'adk-rv-btn', '✕ 關閉')
+    close.type = 'button'
+    close.addEventListener('click', closeRemote)
+    head.appendChild(close)
+    view.appendChild(head)
+
+    var bar = el('div', 'adk-rv-bar')
+    var toggle = el('div', 'adk-rv-toggle')
+    toggle.setAttribute('role', 'group')
+    REMOTE_MODES.forEach(function (m) {
+      var b = el('button', 'adk-rv-mode', m[1])
+      b.type = 'button'
+      b.setAttribute('data-mode', m[0])
+      b.title = m[1] + '（Alt+' + (REMOTE_MODES.indexOf(m) + 1) + '）'
+      b.addEventListener('click', function () { setRemoteMode(m[0]) })
+      toggle.appendChild(b)
+    })
+    bar.appendChild(toggle)
+    bar.appendChild(el('span', 'adk-rv-note'))
+    view.appendChild(bar)
+
+    var panes = el('div', 'adk-rv-panes')
+    var termPane = el('div', 'adk-rv-term')
+    termPane.appendChild(el('div', 'adk-rterm'))
+    panes.appendChild(termPane)
+    panes.appendChild(el('div', 'adk-rv-chat'))
+    view.appendChild(panes)
+    main.appendChild(view)
+    chat.key = ''
+    return view
+  }
+
+  function updateRemoteView() {
+    if (!remoteView) return
+    var view = ensureView()
+    if (!view) return
+    var f = findRemote(remoteView.name, remoteView.id)
+    var s = f && f.session
+    view.querySelector('.adk-rv-server').textContent = remoteView.name + ' /'
+    view.querySelector('.adk-rv-group').textContent = (s && s.group ? s.group : 'default') + ' /'
+    view.querySelector('.adk-rv-title').textContent = s ? (s.title || s.id) : remoteView.id
+    var chip = view.querySelector('.adk-rv-status')
+    var status = s ? (s.status || 'idle') : (f && f.remote && !f.remote.online ? 'offline' : 'unknown')
+    chip.className = 'status-chip adk-rv-status ' + status
+    view.querySelector('.adk-rv-status-text').textContent = status + (s && s.tool ? ' · ' + s.tool : '')
+    view.querySelector('.adk-rv-note').textContent =
+      'SSH → ' + remoteView.name + '　·　終端機內按 Ctrl+Q 會中斷連線（session 仍在 server 上執行）'
+    applyRemoteMode(view)
+  }
+
+  function applyRemoteMode(view) {
+    if (!remoteView) return
+    var mode = remoteMode()
+    view.querySelector('.adk-rv-panes').setAttribute('data-mode', mode)
+    Array.prototype.forEach.call(view.querySelectorAll('.adk-rv-mode'), function (b) {
+      var want = b.getAttribute('data-mode') === mode ? 'true' : 'false'
+      if (b.getAttribute('aria-pressed') !== want) b.setAttribute('aria-pressed', want)
+    })
+    if (mode !== 'chat') ensureTerminal(view.querySelector('.adk-rterm'), remoteView.name, remoteView.id)
+    if (mode !== 'terminal') mountChat(view.querySelector('.adk-rv-chat'), remoteView.name, remoteView.id)
+    setTimeout(fitTerminal, 60)
+  }
+
+  function setRemoteMode(mode) {
+    lsSet(REMOTE_MODE_KEY, mode)
+    var view = document.querySelector('.adk-remote-view')
+    if (view && remoteView) applyRemoteMode(view)
+    if (mode !== 'chat') setTimeout(focusRemoteTerminal, 80)
+  }
+
+  function mountChat(body, name, id) {
+    var key = name + '/' + id
+    if (chat.key === key && chat.body === body && body.firstChild) return
+    chat.key = key
+    chat.body = body
+    if (!chat.mods) chat.mods = Promise.all([import('htm/preact'), import('/static/app/SessionChat.js')])
+    chat.mods.then(function (m) {
+      if (!remoteView || chat.key !== key) return
+      var p = m[0]
+      var SessionChat = m[1].SessionChat
+      p.render(null, body)
+      p.render(p.html`<${SessionChat} key=${key} sessionId=${id} remoteName=${name} active=${true}/>`, body)
+    }).catch(function (err) {
+      chat.mods = null
+      chat.key = ''
+      body.textContent = ''
+      body.appendChild(el('p', 'adk-hint', '無法載入 Chat 元件（' + (err && err.message) + '）。這個 agent-deck 版本可能太舊，請在 WSL 執行 agent-deck update。'))
+    })
+  }
+
+  function unmountChat() {
+    var body = chat.body
+    chat.key = ''
+    chat.body = null
+    if (body && chat.mods) chat.mods.then(function (m) { m[0].render(null, body) }).catch(function () {})
+  }
+
+  // ---- remote terminal
+  function ensureTerminal(frame, name, id) {
+    var key = name + '/' + id
+    if (rterm.key === key && rterm.el === frame) return
+    closeTerminal()
+    rterm.key = key
+    rterm.name = name
+    rterm.id = id
+    rterm.el = frame
+    frame.textContent = ''
+    if (!rterm.mods) rterm.mods = Promise.all([import('@xterm/xterm'), import('@xterm/addon-fit')])
+    rterm.mods.then(function (m) {
+      if (rterm.key !== key || rterm.el !== frame) return
+      var opts = apTermOptions()     // same look as agent-deck's terminal, or the 外觀 settings
+      opts.cursorBlink = true
+      opts.scrollback = 10000
+      opts.linkHandler = pvOscHandler(function () { return pvRemoteCtx(name, id) })
+      var term = new m[0].Terminal(opts)
+      term.__adkRemote = true
+      var fit = new m[1].FitAddon()
+      term.loadAddon(fit)
+      term.open(frame)
+      pvInstallLinks(term, function () { return pvRemoteCtx(name, id) })
+      remoteTermKeys(term, frame)
+      tbHookTerm(term)
+      rterm.term = term
+      rterm.fit = fit
+      term.onData(termInput)
+      rterm.ro = new ResizeObserver(function () { fitTerminal() })
+      rterm.ro.observe(frame)
+      fitTerminal()
+      connectTerminal()
+      if (remoteMode() !== 'chat') term.focus()
+    }).catch(function (err) {
+      rterm.mods = null
+      frame.textContent = '無法載入終端機元件（' + (err && err.message) + '）。這個 agent-deck 版本可能太舊，請在 WSL 執行 agent-deck update。'
+    })
+  }
+
+  // Type in the remote terminal exactly like in agent-deck's own (local) one:
+  //   Shift+Enter -> \n (Ctrl+J): a new line in Claude Code / Codex instead of sending the message
+  //   copy on select, agent-deck's paste fix, and OSC 52 copies from the agent / tmux.
+  function remoteTermKeys(term, frame) {
+    term.attachCustomKeyEventHandler(function (e) {
+      if (e.type === 'keydown' && !e.isComposing && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        termInput('\n')
+        e.preventDefault()          // also stops the keypress that would send \r
+        return false
+      }
+      return true
+    })
+    term.onSelectionChange(function () {
+      var text = term.getSelection()
+      if (text && navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(function () {})
+    })
+    Promise.all([import('/static/app/terminalPaste.js'), import('/static/app/terminalClipboard.js')]).then(function (m) {
+      if (rterm.term !== term) return
+      frame.addEventListener('paste', m[0].createPasteHandler(term), true)
+      m[1].registerOsc52Handler(term)
+    }).catch(function () { /* older agent-deck: xterm's own paste still works */ })
+  }
+
+  function fitTerminal() {
+    var t = rterm.term
+    if (!t || !rterm.fit || !rterm.el || rterm.el.offsetParent === null) return   // hidden (Chat mode)
+    try { rterm.fit.fit() } catch (e) { return }
+    if (t.cols !== rterm.cols || t.rows !== rterm.rows) {
+      rterm.cols = t.cols
+      rterm.rows = t.rows
+      if (rterm.ws && rterm.ws.readyState === 1) rterm.ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
+    }
+  }
+
+  function connectTerminal() {
+    var t = rterm.term
+    if (!t) return
+    rterm.closed = false
+    var url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/__adk/term' +
+      '?remote=' + encodeURIComponent(rterm.name) + '&session=' + encodeURIComponent(rterm.id) +
+      '&cols=' + (t.cols || 120) + '&rows=' + (t.rows || 32)
+    t.write('\x1b[90m透過 SSH 連線到 ' + rterm.name + ' …\x1b[0m\r\n')
+    var ws
+    try { ws = new WebSocket(url) } catch (e) { endTerminal(null, null, null, e.message); return }
+    ws.binaryType = 'arraybuffer'
+    rterm.ws = ws
+    ws.onopen = function () {   // the size may have changed while connecting
+      rterm.cols = t.cols
+      rterm.rows = t.rows
+      ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
+    }
+    ws.onmessage = function (ev) {
+      if (rterm.ws !== ws) return
+      if (typeof ev.data === 'string') {
+        var msg = {}
+        try { msg = JSON.parse(ev.data) } catch (e) { /* ignore */ }
+        if (msg.type === 'exit') endTerminal(ws, msg.code)
+        return
+      }
+      t.write(new Uint8Array(ev.data))
+    }
+    ws.onclose = function (ev) { if (rterm.ws === ws) endTerminal(ws, null, ev) }
+  }
+
+  function endTerminal(ws, code, ev, err) {
+    if (rterm.ws !== ws || !rterm.term) return
+    rterm.ws = null
+    rterm.closed = true
+    var why = ''
+    if (err) why = '：' + err
+    else if (ev && code == null && ev.code === 1006) why = '（無法建立連線：請重新整理視窗；若仍失敗，確認 agent-deck 能用 SSH 連到這台 server）'
+    rterm.term.write('\r\n\x1b[33m[連線已結束' + (code != null ? '，代碼 ' + code : '') + why + '　按 Enter 重新連線]\x1b[0m\r\n')
+    try { if (ws) ws.close() } catch (e) { /* ignore */ }
+  }
+
+  function termInput(data) {
+    if (rterm.closed) {
+      if (data.indexOf('\r') >= 0) { rterm.term.write('\r\n'); connectTerminal() }
+      return
+    }
+    if (rterm.ws && rterm.ws.readyState === 1) rterm.ws.send(textEncoder.encode(data))
+  }
+
+  function closeTerminal() {
+    var ws = rterm.ws
+    rterm.ws = null
+    if (ws) { ws.onclose = null; try { ws.close() } catch (e) { /* ignore */ } }
+    if (rterm.ro) rterm.ro.disconnect()
+    if (rterm.term) { try { rterm.term.dispose() } catch (e) { /* ignore */ } }
+    rterm.key = ''
+    rterm.el = null
+    rterm.term = null
+    rterm.fit = null
+    rterm.ro = null
+    rterm.cols = 0
+    rterm.rows = 0
+  }
+
+  function focusRemoteTerminal() {
+    if (rterm.term && remoteMode() !== 'chat') rterm.term.focus()
+  }
+
+  function openRemote(name, id) {
+    remoteView = { name: name, id: id }
+    try { sessionStorage.setItem(REMOTE_VIEW_KEY, JSON.stringify(remoteView)) } catch (e) { /* ignore */ }
+    root.classList.add('adk-remote-open')
+    if (typeof touchMru === 'function') touchMru('r:' + name + '/' + id)
+    updateRemoteView()
+    renderRemotes()
+  }
+
+  function closeRemote() {
+    if (!remoteView) return
+    remoteView = null
+    try { sessionStorage.removeItem(REMOTE_VIEW_KEY) } catch (e) { /* ignore */ }
+    root.classList.remove('adk-remote-open')
+    closeTerminal()
+    unmountChat()
+    var view = document.querySelector('.adk-remote-view')
+    if (view) view.remove()
+    renderRemotes()
+  }
+
+  // leave the remote view when the user goes back to local things
+  document.addEventListener('click', function (e) {
+    if (!remoteView || !e.target || !e.target.closest) return
+    var t = e.target
+    if (t.closest('.adk-remotes') || t.closest('.adk-remote-view') || t.closest('.top-tab[data-adk-tab="search"]')) return
+    if (t.closest('.sidebar .sess') || t.closest('.sidebar .side-group-head') ||
+        t.closest('.top-tab') || t.closest('.top-search') || t.closest('.mob-tabs')) closeRemote()
+  }, true)
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !remoteView || document.querySelector('.overlay, .dialog, .adk-switcher')) return
+    var a = document.activeElement
+    if (a && a.closest && a.closest('.adk-rterm')) return     // Esc belongs to the agent in the terminal
+    closeRemote()
+  })
+  var pushState = history.pushState
+  history.pushState = function () {
+    var out = pushState.apply(this, arguments)
+    if (remoteView) closeRemote()     // the app selected a local session / group
+    if (typeof noteLocation === 'function') noteLocation()
+    return out
+  }
+  // typing in the sidebar filter also filters the remote rows
+  document.addEventListener('input', function (e) {
+    if (e.target && e.target.closest && e.target.closest('.sidebar .side-filter')) renderRemotes()
+  }, true)
+  // Fleet page: remote session tiles open the same view
+  document.addEventListener('click', function (e) {
+    var tile = e.target && e.target.closest && e.target.closest('.fleet-remote-card .fleet-remote-session-tile')
+    if (!tile) return
+    var card = tile.closest('.fleet-remote-card')
+    var name = card && card.getAttribute('data-remote-name')
+    var id = tile.getAttribute('data-session-id')
+    if (name && id) { e.stopPropagation(); openRemote(name, id) }
+  }, true)
+
+  function scanRemotes() {
+    var list = document.querySelector('.sidebar .side-list')
+    if (list && remotes.data) {
+      var sec = list.querySelector(':scope > .adk-remotes')
+      if (!sec || list.lastElementChild !== sec) renderRemotes()
+    }
+    if (remoteView && !document.querySelector('.app .main > .adk-remote-view')) updateRemoteView()
+  }
+
+  try {
+    var saved = JSON.parse(sessionStorage.getItem(REMOTE_VIEW_KEY) || 'null')
+    if (saved && saved.name && saved.id) {
+      remoteView = saved
+      root.classList.add('adk-remote-open')
+    }
+  } catch (e) { /* ignore */ }
+  loadRemotes()
+
+  // ------------------------------------------------------------------ keyboard: session switcher & friends
+  //   Alt+`          open the switcher (hold Alt like Alt+Tab; tap ` again to move; release Alt to switch)
+  //   Alt+Shift+`    move backwards;  1–9 pick directly;  ↑↓ move;  Enter switch;  Esc cancel
+  //   Alt+W          jump to the next session waiting for you
+  //   Alt+1 / 2 / 3  Terminal / Chat / 並排 for the current session
+  // Alt+Tab itself belongs to Windows, so ` (the key right above Tab) stands in for it.
+  var MRU_KEY = 'adk.mru'
+  var STATUS_RANK = { waiting: 0, running: 1, error: 2, starting: 3, idle: 4, stopped: 5 }
+  var mru = []
+  try { mru = JSON.parse(lsGet(MRU_KEY, '[]')) || [] } catch (e) { mru = [] }
+  var localSessions = []
+  var sw = { open: false, items: [], idx: 0, el: null }
+
+  function touchMru(key) {
+    if (!key) return
+    mru = [key].concat(mru.filter(function (k) { return k !== key })).slice(0, 60)
+    lsSet(MRU_KEY, JSON.stringify(mru))
+  }
+  function currentKey() {
+    if (remoteView) return 'r:' + remoteView.name + '/' + remoteView.id
+    var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    return m ? 'l:' + decodeURIComponent(m[1]) : ''
+  }
+  function noteLocation() {
+    var k = currentKey()
+    if (k && k.charAt(0) === 'l') touchMru(k)
+  }
+  window.addEventListener('popstate', function () { setTimeout(noteLocation, 0) })
+
+  function loadLocal() {
+    fetch('/api/menu', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) {
+        if (!d || !Array.isArray(d.items)) return
+        localSessions = d.items.filter(function (it) { return it && it.type === 'session' && it.session }).map(function (it) { return it.session })
+        if (sw.open) refreshSwitcherStatus()
+      })
+      .catch(function () { /* keep the last list */ })
+  }
+
+  function allEntries() {
+    var list = []
+    localSessions.forEach(function (s) {
+      list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: s.status || 'idle',
+        tool: s.tool || '', group: s.groupPath || '', where: '本機' })
+    })
+    var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+    rs.forEach(function (r) {
+      liveSessions(r).forEach(function (s) {
+        list.push({ key: 'r:' + r.name + '/' + s.id, kind: 'remote', name: r.name, id: s.id, title: s.title || s.id,
+          status: s.status || 'idle', tool: s.tool || '', group: s.group || '', where: r.name })
+      })
+    })
+    return list
+  }
+
+  // current session first, then most recently used, then the rest (waiting first)
+  function orderedEntries() {
+    var cur = currentKey()
+    var rank = {}
+    mru.forEach(function (k, i) { rank[k] = i })
+    var srank = function (e) { return STATUS_RANK[e.status] !== undefined ? STATUS_RANK[e.status] : 9 }
+    return allEntries().sort(function (a, b) {
+      if (a.key === cur) return -1
+      if (b.key === cur) return 1
+      var ra = rank[a.key] !== undefined ? rank[a.key] : 1e6
+      var rb = rank[b.key] !== undefined ? rank[b.key] : 1e6
+      if (ra !== rb) return ra - rb
+      if (srank(a) !== srank(b)) return srank(a) - srank(b)
+      return (a.where + a.title).localeCompare(b.where + b.title)
+    })
+  }
+
+  function toast(text) {
+    var t = el('div', 'adk-toast', text)
+    document.body.appendChild(t)
+    setTimeout(function () { t.classList.add('out') }, 1400)
+    setTimeout(function () { t.remove() }, 1800)
+  }
+
+  function openSwitcher(dir) {
+    sw.items = orderedEntries()
+    if (!sw.items.length) { toast('還沒有可以切換的 session'); return }
+    sw.open = true
+    var hasCurrent = sw.items[0].key === currentKey()
+    sw.idx = dir < 0 ? sw.items.length - 1 : (hasCurrent && sw.items.length > 1 ? 1 : 0)
+    renderSwitcher()
+    loadLocal()
+  }
+
+  function refreshSwitcherStatus() {
+    var fresh = {}
+    allEntries().forEach(function (e) { fresh[e.key] = e })
+    sw.items = sw.items.map(function (e) { return fresh[e.key] || e })   // keep the order while it is open
+    renderSwitcher()
+  }
+
+  function renderSwitcher() {
+    if (!sw.open) return
+    if (!sw.el) {
+      sw.el = el('div', 'adk-switcher')
+      sw.el.addEventListener('mousedown', function (e) { if (e.target === sw.el) closeSwitcher() })
+      document.body.appendChild(sw.el)
+    }
+    var box = el('div', 'adk-sw-box')
+    box.setAttribute('role', 'dialog')
+    box.setAttribute('aria-label', '切換 session')
+    box.appendChild(el('div', 'adk-sw-head', '切換 SESSION（' + sw.items.length + '）'))
+    var list = el('div', 'adk-sw-list')
+    var selRow = null
+    sw.items.forEach(function (it, i) {
+      var row = el('div', 'adk-sw-row ' + it.status + (i === sw.idx ? ' sel' : ''))
+      row.appendChild(el('span', 'adk-sw-num', i < 9 ? String(i + 1) : ''))
+      var dot = el('span', 'dot ' + it.status)
+      dot.style.width = '8px'
+      dot.style.height = '8px'
+      row.appendChild(dot)
+      row.appendChild(el('span', 'adk-sw-title', it.title))
+      row.appendChild(el('span', 'adk-sw-meta', [it.status === 'waiting' ? '等待回覆' : it.status, it.tool, it.group].filter(Boolean).join(' · ')))
+      row.appendChild(el('span', 'adk-sw-where' + (it.kind === 'remote' ? ' remote' : ''), it.where))
+      row.addEventListener('mouseenter', function () { if (sw.idx !== i) { sw.idx = i; markSelection() } })
+      row.addEventListener('click', function () { commitSwitcher(i) })
+      if (i === sw.idx) selRow = row
+      list.appendChild(row)
+    })
+    box.appendChild(list)
+    var foot = el('div', 'adk-sw-foot')
+    foot.innerHTML = '<kbd>Alt</kbd>+<kbd>`</kbd> 下一個　<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> 上一個　放開 <kbd>Alt</kbd> 切換　<kbd>1</kbd>–<kbd>9</kbd> 直接選　<kbd>Esc</kbd> 取消<br>' +
+      '<kbd>Alt</kbd>+<kbd>W</kbd> 下一個等待回覆的 session　<kbd>Alt</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Terminal / Chat / 並排　<kbd>Alt</kbd>+<kbd>O</kbd> 成品面板　<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 搜尋對話'
+    box.appendChild(foot)
+    sw.el.replaceChildren(box)
+    if (selRow) selRow.scrollIntoView({ block: 'nearest' })
+  }
+
+  function markSelection() {
+    if (!sw.el) return
+    Array.prototype.forEach.call(sw.el.querySelectorAll('.adk-sw-row'), function (r, i) { r.classList.toggle('sel', i === sw.idx) })
+    var sel = sw.el.querySelector('.adk-sw-row.sel')
+    if (sel) sel.scrollIntoView({ block: 'nearest' })
+  }
+
+  function moveSwitcher(d) {
+    if (!sw.items.length) return
+    sw.idx = (sw.idx + d + sw.items.length) % sw.items.length
+    markSelection()
+  }
+
+  function closeSwitcher() {
+    sw.open = false
+    if (sw.el) { sw.el.remove(); sw.el = null }
+  }
+
+  function commitSwitcher(i) {
+    var it = sw.items[i === undefined ? sw.idx : i]
+    closeSwitcher()
+    if (it && it.key !== currentKey()) goTo(it)
+    else if (it) focusCurrent()
+  }
+
+  function focusLocalTerminal() {
+    var ta = document.querySelector('.term-wrap .session-terminal .xterm-helper-textarea')
+    if (ta) ta.focus()
+  }
+  function focusCurrent() {
+    if (remoteView) focusRemoteTerminal(); else focusLocalTerminal()
+  }
+
+  function goTo(it) {
+    if (it.kind === 'remote') {
+      openRemote(it.name, it.id)
+      setTimeout(focusRemoteTerminal, 250)
+      return
+    }
+    if (remoteView) closeRemote()
+    openSession(it.id)
+    touchMru(it.key)
+    setTimeout(focusLocalTerminal, 300)
+  }
+
+  function nextWaiting() {
+    var list = allEntries().filter(function (e) { return e.status === 'waiting' })
+    if (!list.length) { toast('目前沒有等待回覆的 session'); return }
+    list.sort(function (a, b) { return (a.where + a.title).localeCompare(b.where + b.title) })
+    var cur = currentKey()
+    var at = -1
+    list.forEach(function (e, i) { if (e.key === cur) at = i })
+    var it = list[(at + 1) % list.length]
+    if (it.key === cur) { toast('只有目前這個 session 在等待回覆'); return }
+    toast('→ ' + it.title + '（' + it.where + '）')
+    goTo(it)
+  }
+
+  function setView(mode) {
+    if (remoteView) { setRemoteMode(mode); return }
+    var group = document.querySelector('.term-wrap .session-view-toggle')
+    if (!group) return
+    var btn = null
+    if (mode === 'split') btn = group.querySelector('.adk-split-btn')
+    else btn = nativeButtons(group).filter(function (b) { return (mode === 'chat') === /chat/i.test(b.textContent || '') })[0]
+    if (btn) btn.click()
+    if (mode !== 'chat') setTimeout(focusLocalTerminal, 120)
+  }
+
+  function plainAlt(e) { return e.altKey && !e.ctrlKey && !e.metaKey }
+  window.addEventListener('keydown', function (e) {
+    if (plainAlt(e) && e.code === 'Backquote') {
+      e.preventDefault()
+      e.stopPropagation()
+      if (!sw.open) openSwitcher(e.shiftKey ? -1 : 1); else moveSwitcher(e.shiftKey ? -1 : 1)
+      return
+    }
+    if (sw.open) {
+      if (e.key === 'Escape') closeSwitcher()
+      else if (e.key === 'Enter') commitSwitcher()
+      else if (e.key === 'ArrowDown' || (e.key === 'Tab' && !e.shiftKey)) moveSwitcher(1)
+      else if (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) moveSwitcher(-1)
+      else if (/^Digit[1-9]$/.test(e.code)) {
+        var n = Number(e.code.slice(5)) - 1
+        if (n < sw.items.length) commitSwitcher(n)
+      }
+      e.preventDefault()       // nothing reaches the page or the terminal while the switcher is open
+      e.stopPropagation()
+      return
+    }
+    if (plainAlt(e) && !e.shiftKey) {
+      if (e.code === 'KeyW') { e.preventDefault(); e.stopPropagation(); nextWaiting(); return }
+      if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3') {
+        e.preventDefault()
+        e.stopPropagation()
+        setView(REMOTE_MODES[Number(e.code.slice(5)) - 1][0])
+      }
+    }
+  }, true)
+  window.addEventListener('keyup', function (e) {
+    if (sw.open && e.key === 'Alt') { e.preventDefault(); e.stopPropagation(); commitSwitcher() }
+  }, true)
+  window.addEventListener('blur', function () { if (sw.open) closeSwitcher() })
+
+  noteLocation()
+  loadLocal()
+  setInterval(function () { if (document.visibilityState === 'visible') loadLocal() }, 5000)
+
+  // ------------------------------------------------------------------ 成品 panel: open what the agent produced
+  // A panel docked right of the terminal. Ways in: Ctrl+click a file name in a terminal (local or remote),
+  // click a `path` in Chat, or Alt+O for the files this session mentioned. adk_proxy.py reads the files
+  // (/__adk/fs/*): from WSL, or over SSH from the remote the session runs on.
+  var PV_W_KEY = 'adk.pvWidth'
+  var PV_GRID_KEY = 'adk.pvGrid'
+  var PV_EXT = 'png|jpe?g|gif|webp|bmp|svg|avif|ico|tiff?|exr|hdr|mp4|m4v|webm|mov|mkv|ogv|avi|mp3|wav|ogg|oga|flac|m4a|aac|' +
+    'pdf|html?|md|markdown|rst|txt|log|csv|tsv|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|xml|py|pyi|ipynb|sh|bash|zsh|' +
+    'ps1|bat|js|mjs|cjs|ts|tsx|jsx|go|rs|java|kt|c|h|cc|cpp|cxx|hpp|cs|rb|php|lua|swift|scala|sql|css|scss|less|vue|' +
+    'svelte|diff|patch|tex|bib|usda?|usdc|usdz|obj|mtl|ply|stl|glb|gltf|fbx|urdf|sdf|npy|npz|pt|pth|ckpt|onnx|' +
+    'safetensors|pkl|h5|hdf5|parquet|zip|tar|gz|tgz|whl|docx?|xlsx?|pptx?'
+  var PV_SEG = '[A-Za-z0-9_.+@%~\\-]+'
+  var PV_RE = new RegExp('(?<![A-Za-z0-9_.+@%~\\-/:\\\\])(?:file://)?((?:~|\\.{1,2})?/?(?:' + PV_SEG + '/)*' + PV_SEG +
+    '/?)(?::(\\d+)(?::\\d+)?)?(?![A-Za-z0-9_+@%~\\-/]|\\.[A-Za-z0-9_])', 'g')
+  var PV_EXT_RE = new RegExp('\\.(' + PV_EXT + ')$', 'i')
+  var PV_HOST_RE = /^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|org|net|io|dev|ai|co|edu|gov|app|cloud|tw|cn|jp|uk|de)$/i
+  var PV_NOISE_RE = /^([A-Z][a-z0-9]*|node|next|vue|nuxt|three|chart|d3|express|react|angular|deno|bun|p5|socket\.io)\.js$/i
+  var PV_KINDS = [
+    ['image', /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i], ['video', /\.(mp4|m4v|webm|mov|ogv|mkv)$/i],
+    ['audio', /\.(mp3|wav|ogg|oga|flac|m4a|aac)$/i], ['pdf', /\.pdf$/i], ['html', /\.html?$/i],
+    ['markdown', /\.(md|markdown)$/i], ['csv', /\.(csv|tsv)$/i], ['json', /\.json$/i], ['notebook', /\.ipynb$/i],
+    ['binary', /\.(tiff?|exr|hdr|avi|usdc|usdz|glb|fbx|npy|npz|pt|pth|ckpt|onnx|safetensors|pkl|h5|hdf5|parquet|zip|tar|gz|tgz|whl|docx?|xlsx?|pptx?|stl)$/i],
+  ]
+  var PV_LANG = { py: 'py', pyi: 'py', ipynb: 'json', js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js', go: 'go',
+    rs: 'rust', sh: 'sh', bash: 'sh', zsh: 'sh', sql: 'sql', yaml: 'yaml', yml: 'yaml', toml: 'yaml', json: 'json',
+    jsonl: 'json', diff: 'diff', patch: 'diff', java: 'js', kt: 'js', c: 'js', h: 'js', cc: 'js', cpp: 'js', hpp: 'js', cs: 'js', swift: 'js' }
+  var PV_TEXT_MAX = 2 * 1024 * 1024
+
+  var pv = {
+    el: null, open: false, view: null, history: [], seq: 0, items: [], sel: 0, filter: '',
+    listKey: '', listTimer: null, dirCache: {}, mods: null, localTerms: [], vnode: null,
+  }
+
+  function pvTok(m) {
+    var path = m[1]
+    if (!/[A-Za-z]/.test(path) || path.length < 3 || /^(~|\.+)\/?$/.test(path) || /^\/(dev|proc|sys)\//.test(path)) return null
+    var bare = path.replace(/\/+$/, '')
+    var segs = bare.split('/').filter(Boolean)
+    if (!segs.length || /^\.+$/.test(segs[segs.length - 1])) return null
+    var anchored = /^(~|\.{1,2})?\//.test(path)
+    if (!anchored && PV_HOST_RE.test(segs[0])) return null
+    var dir = /\/$/.test(path)
+    var ext = PV_EXT_RE.test(bare)
+    if (!dir && !ext && !(anchored && segs.length >= 2) && segs.length < 3) return null
+    return { path: path, line: m[2] ? Number(m[2]) : 0, dir: dir, text: m[0] }
+  }
+  function pvFindAll(text) {
+    var out = []
+    if (!text || text.length > 20000 || !/[./]/.test(text)) return out
+    PV_RE.lastIndex = 0
+    var m
+    while ((m = PV_RE.exec(text))) {
+      var t = pvTok(m)
+      if (t) { t.index = m.index; out.push(t) }
+    }
+    return out
+  }
+  function pvBase(p) { var s = String(p).replace(/\/+$/, ''); return s.slice(s.lastIndexOf('/') + 1) || s }
+  function pvDirname(p) { var i = String(p).lastIndexOf('/'); return i > 0 ? p.slice(0, i) : '/' }
+  function pvKind(name) {
+    for (var i = 0; i < PV_KINDS.length; i++) if (PV_KINDS[i][1].test(name)) return PV_KINDS[i][0]
+    return 'text'
+  }
+  function pvExt(name) { var m = /\.([A-Za-z0-9]+)$/.exec(name || ''); return m ? m[1].toLowerCase() : '' }
+  function pvSize(n) {
+    if (!(n >= 0)) return ''
+    if (n < 1024) return n + ' B'
+    var u = ['KB', 'MB', 'GB', 'TB'], i = -1
+    do { n /= 1024; i++ } while (n >= 1024 && i < u.length - 1)
+    return n.toFixed(n < 10 ? 1 : 0) + ' ' + u[i]
+  }
+  function pvTime(t) {
+    if (!t) return ''
+    var d = new Date(t * 1000), z = function (n) { return (n < 10 ? '0' : '') + n }
+    return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + ' ' + z(d.getHours()) + ':' + z(d.getMinutes())
+  }
+  function pvNat(a, b) { return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) }
+  function pvWith(url, k, v) { return url + (url.indexOf('?') >= 0 ? '&' : '?') + k + '=' + encodeURIComponent(v) }
+
+  // ---- which session / where its files live
+  function pvRemoteCtx(name, id) {
+    var f = findRemote(name, id)
+    var s = f && f.session
+    return { loc: name, cwd: (s && s.path) || '', where: name, title: s ? (s.title || s.id) : id, key: 'r:' + name + '/' + id,
+      remote: name, id: id }
+  }
+  function pvLocalCtx(id) {
+    var s = null
+    localSessions.forEach(function (x) { if (x.id === id) s = x })
+    return { loc: '_local', cwd: (s && s.projectPath) || '', where: '本機', title: s ? (s.title || s.id) : id, key: 'l:' + id, id: id }
+  }
+  function pvCtx() {
+    if (remoteView) return pvRemoteCtx(remoteView.name, remoteView.id)
+    var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    return m ? pvLocalCtx(decodeURIComponent(m[1])) : null
+  }
+
+  // ---- terminal links: plain file names (any terminal) + OSC 8 file:// links
+  function pvFileUrl(uri) {
+    try {
+      var u = new URL(String(uri))
+      if (u.protocol !== 'file:') return ''
+      var p = decodeURIComponent(u.pathname)
+      return /[\u0000-\u001f]/.test(p) ? '' : p
+    } catch (e) { return '' }
+  }
+  function pvOscHandler(ctxFn) {
+    return {
+      allowNonHttpProtocols: true,
+      hoveredLink: '',
+      activate: function (ev, uri) {
+        var p = pvFileUrl(uri)
+        if (p) { pvOpenPath({ path: p, line: 0 }, ctxFn()); return }
+        if (!/^https?:\/\//i.test(String(uri))) return
+        if (!window.confirm('開啟這個連結？\n\n' + uri)) return     // same caution as agent-deck's terminal
+        var w = window.open()
+        if (w) { try { w.opener = null } catch (e) { /* ignore */ } w.location.href = uri }
+      },
+      hover: function (ev, uri) { this.hoveredLink = uri },
+      leave: function (ev, uri) { if (this.hoveredLink === uri) this.hoveredLink = '' },
+    }
+  }
+  // one logical line (wrapped rows joined) with a map from string index -> [col, row, width]
+  function pvLine(term, y) {
+    var buf = term.buffer.active
+    var start = y - 1
+    while (start > 0) { var l = buf.getLine(start); if (!l || !l.isWrapped) break; start-- }
+    var text = '', map = [], cell
+    for (var row = start; row < buf.length && row < start + 30; row++) {
+      var line = buf.getLine(row)
+      if (!line || (row > start && !line.isWrapped)) break
+      for (var x = 0; x < line.length; x++) {
+        cell = line.getCell(x, cell)
+        if (!cell) break
+        var w = cell.getWidth()
+        if (!w) continue
+        var ch = cell.getChars() || ' '
+        for (var k = 0; k < ch.length; k++) { text += ch[k]; map.push([x, row + 1, w]) }
+      }
+    }
+    return { text: text, map: map, first: start + 1 }
+  }
+  function pvInstallLinks(term, ctxFn) {
+    if (!term || term.__adkLinks || !term.registerLinkProvider) return
+    term.__adkLinks = true
+    var hovered = null
+    term.registerLinkProvider({
+      provideLinks: function (y, cb) {
+        var links = []
+        try {
+          var ln = pvLine(term, y)
+          pvFindAll(ln.text).forEach(function (t) {
+            var s = ln.map[t.index], e = ln.map[t.index + t.text.length - 1]
+            if (!s || !e || e[1] < y || s[1] > y) return
+            links.push({
+              text: t.text,
+              range: { start: { x: s[0] + 1, y: s[1] }, end: { x: e[0] + e[2], y: e[1] } },
+              decorations: { pointerCursor: true, underline: true },
+              activate: function (ev) { if (ev && (ev.ctrlKey || ev.metaKey)) pvOpenPath(t, ctxFn()) },
+              hover: function () { hovered = t },
+              leave: function () { if (hovered === t) hovered = null },
+            })
+          })
+        } catch (e) { /* never break the terminal */ }
+        cb(links.length ? links : undefined)
+      },
+    })
+    // Ctrl+click while the program captures the mouse (tmux `mouse on`): xterm would hand the click to
+    // the program, so take it first (same idea as agent-deck's own Ctrl+click for links).
+    var host = term.element
+    if (!host) return
+    var pressed = null, swallowing = false
+    var osc = function () { var h = term.options && term.options.linkHandler; return h && h.hoveredLink }
+    var stop = function (ev) { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation() }
+    host.addEventListener('mousedown', function (ev) {
+      swallowing = false
+      var link = hovered || (term.__adkRemote && osc() ? { osc: osc() } : null)
+      if (!link || ev.button !== 0 || !(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return
+      swallowing = true
+      pressed = ev.detail > 1 ? null : link
+      stop(ev)
+    }, true)
+    host.addEventListener('mouseup', function (ev) {
+      if (!swallowing || ev.button !== 0) return
+      stop(ev)
+      var link = pressed
+      pressed = null
+      if (!link) return
+      if (link.osc) { term.options.linkHandler.activate(ev, link.osc) }
+      else if (hovered === link) pvOpenPath(link, ctxFn())
+    }, true)
+    host.addEventListener('click', function (ev) { if (swallowing) { swallowing = false; stop(ev) } }, true)
+  }
+  // agent-deck's own terminals: hook every xterm Terminal it opens (same module instance via the import map)
+  function pvHookLocal(term) {
+    if (term.__adkHooked || term.__adkRemote) return
+    term.__adkHooked = true
+    var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    var sid = m ? decodeURIComponent(m[1]) : ''
+    term.__adkSession = sid
+    var ctxFn = function () {
+      var cur = location.pathname.match(/^\/s\/([^/]+)$/)
+      return pvLocalCtx(term.__adkSession || (cur ? decodeURIComponent(cur[1]) : ''))
+    }
+    pv.localTerms = pv.localTerms.filter(function (t) { return t.element && document.contains(t.element) }).concat([term])
+    pvInstallLinks(term, ctxFn)
+    if (typeof apApplyTerm === 'function') apApplyTerm(term, false)
+    if (typeof tbHookTerm === 'function') tbHookTerm(term)
+    var h = term.options && term.options.linkHandler
+    if (h && !h.__adk && typeof h.activate === 'function') {
+      var orig = h.activate
+      h.activate = function (ev, uri) {           // file:// links -> the panel instead of "path copied"
+        var p = pvFileUrl(uri)
+        if (p) { pvOpenPath({ path: p, line: 0 }, ctxFn()); return }
+        return orig.apply(this, arguments)
+      }
+      h.__adk = true
+    }
+  }
+  import('@xterm/xterm').then(function (m) {
+    var P = m && m.Terminal && m.Terminal.prototype
+    if (!P || P.__adkPatched) return
+    P.__adkPatched = true
+    var open = P.open, write = P.write
+    P.open = function () {
+      var out = open.apply(this, arguments)
+      try { pvHookLocal(this) } catch (e) { /* ignore */ }
+      return out
+    }
+    P.write = function () {   // a terminal opened before this patch: hook it at its next output
+      if (!this.__adkHooked && !this.__adkRemote && this.element) { try { pvHookLocal(this) } catch (e) { /* ignore */ } }
+      return write.apply(this, arguments)
+    }
+  }).catch(function () { /* no xterm: nothing to hook */ })
+
+  // Chat: `path` code spans become clickable
+  function pvMarkChat() {
+    var codes = document.querySelectorAll('.session-chat code:not([data-adk-p])')
+    for (var i = 0; i < codes.length && i < 400; i++) {
+      var c = codes[i]
+      var hit = c.closest('pre') ? null : pvFindAll((c.textContent || '').trim())[0]
+      var ok = hit && hit.text.length === (c.textContent || '').trim().length
+      c.setAttribute('data-adk-p', ok ? '1' : '0')
+      if (ok) c.title = '點擊在成品面板開啟'
+    }
+  }
+  document.addEventListener('click', function (e) {
+    var c = e.target && e.target.closest && e.target.closest('.session-chat code[data-adk-p="1"]')
+    if (!c) return
+    var t = pvFindAll((c.textContent || '').trim())[0]
+    var ctx = c.closest('.adk-remote-view') && remoteView ? pvRemoteCtx(remoteView.name, remoteView.id) : pvCtx()
+    if (t && ctx) { e.preventDefault(); pvOpenPath(t, ctx) }
+  })
+
+  // ---- talking to the proxy
+  function pvStat(loc, path, cwd) {
+    var url = '/__adk/fs/stat?loc=' + encodeURIComponent(loc) + '&path=' + encodeURIComponent(path) +
+      (cwd ? '&cwd=' + encodeURIComponent(cwd) : '')
+    return fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+      if (r.status === 404) return { ok: false, error: 'old-proxy' }
+      if (r.status === 401) return { ok: false, error: 'auth' }
+      return r.json()
+    }).catch(function (e) { return { ok: false, error: 'network', detail: e && e.message } })
+  }
+  function pvDir(loc, path) {
+    var key = loc + '\n' + path
+    var c = pv.dirCache[key]
+    if (c && Date.now() - c.at < 15000) return c.p
+    var p = pvStat(loc, path, '')
+    pv.dirCache[key] = { at: Date.now(), p: p }
+    return p
+  }
+  function pvLoadMods() {
+    if (!pv.mods) {
+      pv.mods = Promise.all([import('htm/preact'), import('/static/app/miniMarkdown.js'), import('/static/app/codeHighlight.js')])
+        .then(function (m) { return { p: m[0], md: m[1].renderMarkdown, hl: m[2].highlightCode } })
+      pv.mods.catch(function () { pv.mods = null })
+    }
+    return pv.mods
+  }
+
+  // ---- the panel
+  function pvWidth() {
+    var w = Number(lsGet(PV_W_KEY, ''))
+    if (!w) {   // first time: a share of the terminal column, so the terminal stays usable
+      var main = document.querySelector('.app .main'), rail = document.querySelector('.app > .rightrail')
+      var room = (main ? main.getBoundingClientRect().width : window.innerWidth * 0.6) + (rail ? rail.getBoundingClientRect().width : 0)
+      w = Math.min(760, Math.round(room * 0.45))
+    }
+    return Math.max(320, Math.min(Math.round(window.innerWidth * 0.75), w))
+  }
+  function pvApplyWidth(w) { root.style.setProperty('--adk-pv-w', Math.round(w) + 'px') }
+  function pvButton(text, title, fn, cls) {
+    var b = el('button', 'adk-pv-btn' + (cls ? ' ' + cls : ''), text)
+    b.type = 'button'
+    b.title = title
+    b.addEventListener('click', function (e) { e.preventDefault(); fn() })
+    return b
+  }
+  function pvEnsure() {
+    var app = document.querySelector('.app')
+    if (!app) return null
+    if (pv.el && pv.el.parentNode === app) return pv.el
+    if (!pv.el) {
+      var a = el('aside', 'adk-pv')
+      a.tabIndex = -1
+      a.setAttribute('aria-label', '成品預覽')
+      var grip = el('div', 'adk-pv-grip')
+      grip.title = '拖曳調整寬度（雙擊：放大／還原）'
+      a.appendChild(grip)
+      var head = el('div', 'adk-pv-head')
+      head.appendChild(pvButton('←', '返回（Backspace）', pvBack, 'adk-pv-back'))
+      head.appendChild(el('span', 'adk-pv-kicker', '成品'))
+      head.appendChild(el('span', 'adk-pv-loc'))
+      head.appendChild(el('span', 'adk-pv-fill'))
+      head.appendChild(pvButton('清單', '這個 session 提到的檔案（Alt+O）', function () { pvShowList(true) }, 'adk-pv-tolist'))
+      head.appendChild(pvButton('資料夾', '所在資料夾（Alt+↑）', pvUp, 'adk-pv-up'))
+      head.appendChild(pvButton('↻', '重新載入（F5 只重新整理這裡：Ctrl+R）', pvReload))
+      head.appendChild(pvButton('下載', '下載到 Windows 的「下載」資料夾', pvDownload, 'adk-pv-dl'))
+      head.appendChild(pvButton('⧉', '在新視窗開啟', pvPopout, 'adk-pv-pop'))
+      head.appendChild(pvButton('✕', '關閉（Esc／Alt+O）', function () { pvClose(true) }))
+      a.appendChild(head)
+      a.appendChild(el('div', 'adk-pv-title'))
+      var sub = el('div', 'adk-pv-sub')
+      var path = el('span', 'adk-pv-path')
+      path.title = '點擊複製路徑'
+      path.addEventListener('click', function () {
+        var t = path.getAttribute('data-path') || ''
+        if (t && navigator.clipboard) navigator.clipboard.writeText(t).then(function () { toast('已複製路徑') }, function () {})
+      })
+      sub.appendChild(path)
+      a.appendChild(sub)
+      var fbar = el('div', 'adk-pv-filterbar')
+      var input = el('input', 'adk-pv-filter')
+      input.type = 'text'
+      input.spellcheck = false
+      input.placeholder = '篩選…　↑↓ 選擇　Enter 開啟　Esc 關閉'
+      input.addEventListener('input', function () { pv.filter = input.value; pv.sel = 0; pvRenderRows() })
+      fbar.appendChild(input)
+      a.appendChild(fbar)
+      a.appendChild(el('div', 'adk-pv-body'))
+      a.appendChild(el('div', 'adk-pv-foot'))
+      a.addEventListener('keydown', pvKey)
+      pvGrip(grip)
+      pv.el = a
+    }
+    app.appendChild(pv.el)
+    return pv.el
+  }
+  function pvGrip(grip) {
+    var drag = null
+    grip.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return
+      drag = { x: e.clientX, w: pv.el.getBoundingClientRect().width }
+      grip.setPointerCapture(e.pointerId)
+      root.classList.add('adk-pv-resizing')
+      e.preventDefault()
+    })
+    grip.addEventListener('pointermove', function (e) {
+      if (!drag) return
+      var w = Math.max(320, Math.min(window.innerWidth * 0.8, drag.w + (drag.x - e.clientX)))
+      pvApplyWidth(w)
+    })
+    var end = function () {
+      if (!drag) return
+      drag = null
+      root.classList.remove('adk-pv-resizing')
+      lsSet(PV_W_KEY, String(Math.round(pv.el.getBoundingClientRect().width)))
+      window.dispatchEvent(new Event('resize'))
+    }
+    grip.addEventListener('pointerup', end)
+    grip.addEventListener('pointercancel', end)
+    grip.addEventListener('dblclick', function () {
+      var wide = Math.round(window.innerWidth * 0.66)
+      var w = pv.el.getBoundingClientRect().width < wide - 20 ? wide : Math.round(window.innerWidth * 0.36)
+      pvApplyWidth(w)
+      lsSet(PV_W_KEY, String(w))
+      window.dispatchEvent(new Event('resize'))
+    })
+  }
+  function pvOpenPanel() {
+    if (!pvEnsure()) return false
+    if (!pv.open) {
+      pv.open = true
+      pvApplyWidth(pvWidth())
+      root.classList.add('adk-pv-open')
+      setTimeout(function () { window.dispatchEvent(new Event('resize')) }, 60)
+    }
+    return true
+  }
+  function pvClose(refocus) {
+    if (!pv.open) return
+    pv.open = false
+    root.classList.remove('adk-pv-open')
+    clearInterval(pv.listTimer)
+    pvUnmount()
+    var body = pv.el && pv.el.querySelector('.adk-pv-body')
+    if (body) body.replaceChildren()
+    pv.view = null
+    pv.history = []
+    setTimeout(function () { window.dispatchEvent(new Event('resize')) }, 60)
+    if (refocus) setTimeout(focusCurrent, 80)
+  }
+  function pvFocused() { var a = document.activeElement; return !!(pv.el && a && pv.el.contains(a)) }
+  function pvFocus() {
+    if (!pv.el) return
+    var input = pv.el.querySelector('.adk-pv-filter')
+    if (pv.view && (pv.view.kind === 'list' || pv.view.kind === 'dir')) input.focus()
+    else pv.el.focus()
+  }
+  function pvUnmount() {
+    if (pv.vnode && pv.mods) {
+      var node = pv.vnode
+      pv.mods.then(function (m) { m.p.render(null, node) }).catch(function () {})
+    }
+    pv.vnode = null
+  }
+  function pvSetHead(o) {
+    var a = pv.el
+    a.querySelector('.adk-pv-title').textContent = o.title || ''
+    a.querySelector('.adk-pv-loc').textContent = o.loc || ''
+    var path = a.querySelector('.adk-pv-path')
+    path.textContent = o.path ? '\u200e' + o.path + '\u200e' : ''    // LRM: keep the leading / in place (rtl ellipsis)
+    path.setAttribute('data-path', o.path || '')
+    a.setAttribute('data-view', o.kind)
+    a.querySelector('.adk-pv-back').disabled = !pv.history.length && o.kind === 'list'
+    if (o.kind === 'list' || o.kind === 'dir') {   // every newly shown list starts unfiltered
+      a.querySelector('.adk-pv-filter').value = ''
+      pv.filter = ''
+    }
+  }
+  function pvBody() {
+    pvUnmount()
+    var body = pv.el.querySelector('.adk-pv-body')
+    body.replaceChildren()
+    body.scrollTop = 0
+    return body
+  }
+  function pvFoot(nodes) {
+    var foot = pv.el.querySelector('.adk-pv-foot')
+    foot.replaceChildren()
+    ;(nodes || []).forEach(function (n) { if (n) foot.appendChild(typeof n === 'string' ? el('span', '', n) : n) })
+  }
+  function pvLocName(loc) { return loc === '_local' ? '本機（WSL）' : loc }
+  function pvGo(view, push) {
+    if (push && pv.view) pv.history.push(pv.view)
+    if (pv.history.length > 50) pv.history.shift()
+    pv.view = view
+    clearInterval(pv.listTimer)
+    if (view.kind === 'list') renderList(view)
+    else if (view.kind === 'dir') renderDir(view)
+    else if (view.kind === 'file') renderFile(view)
+    else if (view.kind === 'error') renderError(view)
+    else if (view.kind === 'loading') renderLoading(view)
+  }
+  function pvBack() {
+    if (!pv.history.length) { if (pv.view && pv.view.kind !== 'list') pvShowList(false); return }
+    pv.seq++
+    pvGo(pv.history.pop(), false)
+    pvFocus()
+  }
+
+  // open a path the agent mentioned: resolve it (relative paths against the session's folder), then show it
+  function pvOpenPath(t, ctx, opts) {
+    if (!ctx) { toast('先選擇一個 session'); return }
+    if (!pvOpenPanel()) return
+    opts = opts || {}
+    var p = String(t.path || '').replace(/^file:\/\//, '')
+    var seq = ++pv.seq
+    pvGo({ kind: 'loading', ctx: ctx, path: p, sibs: opts.sibs, idx: opts.idx }, opts.push !== false && !!pv.view && pv.view.kind !== 'loading')
+    pvStat(ctx.loc, p, ctx.cwd).then(function (res) {
+      if (seq !== pv.seq || !pv.open) return
+      if (!res.ok) { pvGo({ kind: 'error', ctx: ctx, res: res, want: p }, false); return }
+      if (res.type === 'dir') pvGo({ kind: 'dir', ctx: ctx, res: res }, false)
+      else pvGo({ kind: 'file', ctx: ctx, res: res, line: t.line || 0, sibs: opts.sibs, idx: opts.idx }, false)
+      if (opts.focus) pvFocus()
+    })
+  }
+  function renderLoading(v) {
+    pvSetHead({ kind: 'loading', title: pvBase(v.path), loc: pvLocName(v.ctx.loc), path: v.path })
+    var body = pvBody()
+    body.appendChild(el('div', 'adk-pv-empty', v.ctx.loc === '_local' ? '讀取中…' : '透過 SSH 向 ' + v.ctx.loc + ' 讀取中…'))
+    pvFoot([])
+  }
+  function renderError(v) {
+    var res = v.res, ctx = v.ctx
+    pvSetHead({ kind: 'error', title: pvBase(v.want), loc: pvLocName(ctx.loc), path: res.path || v.want })
+    var body = pvBody()
+    var box = el('div', 'adk-pv-msg')
+    var msg = {
+      notfound: '找不到這個檔案或資料夾。',
+      private: '這個位置可能含有金鑰或密碼（.ssh、.aws、金鑰檔…），為了安全不在面板裡開啟。',
+      denied: '沒有讀取權限。',
+      timeout: '讀取逾時。',
+      ssh: '無法透過 SSH 讀取 ' + ctx.loc + '。',
+      exec: '無法讀取檔案。',
+      'unknown-remote': 'agent-deck 的 remote 設定裡找不到 ' + ctx.loc + '。',
+      'old-proxy': '面板需要新版的 Agent Deck Desktop 背景程式：請在系統匣圖示按右鍵 →「重新啟動」。',
+      auth: '登入已失效：請從系統匣重新開啟 Agent Deck 視窗。',
+      network: '連不到 Agent Deck Desktop 背景程式。',
+    }[res.error] || ('無法開啟（' + (res.error || '未知錯誤') + '）')
+    box.appendChild(el('p', 'adk-pv-msg-t', msg))
+    if (res.detail) box.appendChild(el('pre', 'adk-pv-msg-d', res.detail))
+    if (res.error === 'notfound') {
+      if (!/^(\/|~)/.test(v.want)) box.appendChild(el('p', '', '相對路徑是以 session 的工作目錄為準：' + (ctx.cwd || '（未知，改用家目錄）')))
+      if (res.candidates && res.candidates.length) {
+        box.appendChild(el('p', '', '找到幾個可能的檔案：'))
+        res.candidates.forEach(function (c) {
+          var b = pvButton(c, '開啟', function () { pvOpenPath({ path: c }, ctx) }, 'adk-pv-cand')
+          box.appendChild(b)
+        })
+      }
+      if (ctx.cwd) box.appendChild(pvButton('瀏覽工作目錄', ctx.cwd, function () { pvOpenPath({ path: ctx.cwd }, ctx) }))
+    }
+    body.appendChild(box)
+    pvFoot([])
+  }
+
+  // ---- 成品 list: files the session mentioned (terminal output + Chat history), newest first
+  function pvTermsFor(ctx) {
+    if (ctx.remote) return rterm.term && rterm.key === ctx.remote + '/' + ctx.id ? [rterm.term] : []
+    pv.localTerms = pv.localTerms.filter(function (t) { return t.element && document.contains(t.element) })
+    return pv.localTerms.filter(function (t) { return !t.__adkSession || t.__adkSession === ctx.id })
+  }
+  function pvScanTerm(term, add) {
+    var buf = term.buffer.active
+    var y = buf.length, stopAt = Math.max(0, buf.length - 4000)
+    while (y > stopAt) {
+      var end = y, text = ''
+      while (y > stopAt) {
+        var line = buf.getLine(y - 1)
+        if (!line) break
+        text = line.translateToString(true) + text
+        y--
+        if (!line.isWrapped) break
+      }
+      if (end === y) y--
+      var hits = pvFindAll(text)
+      for (var i = hits.length - 1; i >= 0; i--) add(hits[i], 'term')
+    }
+  }
+  function pvTimeline(ctx) {
+    var url = (ctx.remote ? '/api/remotes/' + encodeURIComponent(ctx.remote) : '/api') + '/sessions/' +
+      encodeURIComponent(ctx.id) + '/timeline?tail=150'
+    return fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) { return d && Array.isArray(d.turns) ? d.turns : null })
+      .catch(function () { return null })
+  }
+  function pvCollect(ctx) {
+    var items = [], seen = {}
+    var add = function (t, src) {
+      var key = t.path.replace(/^file:\/\//, '').replace(/\/+$/, '')
+      if (!t.dir && t.path.indexOf('/') < 0 && PV_NOISE_RE.test(t.path)) return
+      if (seen[key]) { if (seen[key].src.indexOf(src) < 0) seen[key].src.push(src); return }
+      var it = { path: t.path.replace(/^file:\/\//, ''), line: t.line, dir: t.dir, src: [src] }
+      seen[key] = it
+      if (items.length < 300) items.push(it)
+    }
+    pvTermsFor(ctx).forEach(function (term) { try { pvScanTerm(term, add) } catch (e) { /* ignore */ } })
+    return pvTimeline(ctx).then(function (turns) {
+      if (turns) {
+        for (var i = turns.length - 1; i >= 0; i--) {
+          var r = turns[i] || {}
+          ;[r.body, r.summary, r.title].forEach(function (text) {
+            if (typeof text !== 'string') return
+            var hits = pvFindAll(text.length > 20000 ? text.slice(-20000) : text)
+            for (var k = hits.length - 1; k >= 0; k--) add(hits[k], 'chat')
+          })
+        }
+      }
+      return { items: items, chat: !!turns }
+    })
+  }
+  function pvShowList(focus) {
+    var ctx = pvCtx()
+    if (!ctx) { toast('先選擇一個 session，再按 Alt+O'); return }
+    if (!pvOpenPanel()) return
+    pv.seq++
+    pvGo({ kind: 'list', ctx: ctx }, !!pv.view && pv.view.kind !== 'list' && pv.view.kind !== 'loading')
+    if (focus) pvFocus()
+  }
+  function renderList(v) {
+    var ctx = v.ctx
+    pvSetHead({ kind: 'list', title: '這個 session 提到的檔案', loc: ctx.where + ' · ' + ctx.title, path: ctx.cwd })
+    if (!pv.items.length || pv.listKey !== ctx.key) { pv.items = []; pv.sel = 0; pvBody().appendChild(el('div', 'adk-pv-empty', '整理中…')) }
+    else pvRenderRows()
+    var refresh = function () {
+      var seq = pv.seq
+      pvCollect(ctx).then(function (r) {
+        if (seq !== pv.seq || !pv.open || pv.view !== v) return
+        var key = ctx.key + '|' + r.chat + '|' + r.items.map(function (i) { return i.path + ':' + i.src.join('') }).join('\n')
+        if (key === v.sig) return
+        v.sig = key
+        v.chat = r.chat
+        var cur = pv.items[pv.sel]
+        pv.items = r.items
+        pv.listKey = ctx.key
+        if (cur) { pv.items.forEach(function (it, i) { if (it.path === cur.path) pv.sel = i }) }
+        pvRenderRows()
+      })
+    }
+    refresh()
+    pv.listTimer = setInterval(function () { if (document.visibilityState === 'visible') refresh() }, 5000)
+  }
+  function pvTag(name, dir) {
+    if (dir) return 'DIR'
+    var e = pvExt(name)
+    return e ? e.toUpperCase().slice(0, 5) : 'FILE'
+  }
+  function pvRows() {
+    var v = pv.view
+    if (!v) return []
+    var f = pv.filter.trim().toLowerCase()
+    var rows
+    if (v.kind === 'list') {
+      rows = pv.items.map(function (it) { return { label: pvBase(it.path), sub: it.path, dir: it.dir, item: it, src: it.src } })
+      if (v.ctx.cwd) rows.unshift({ label: '工作目錄', sub: v.ctx.cwd, dir: true, item: { path: v.ctx.cwd, dir: true }, src: [] })
+    } else if (v.kind === 'dir') {
+      var res = v.res
+      rows = (res.entries || []).slice().sort(function (a, b) {
+        if ((a.type === 'dir') !== (b.type === 'dir')) return a.type === 'dir' ? -1 : 1
+        return pvNat(a.name, b.name)
+      }).map(function (e) {
+        return { label: e.name, sub: e.type === 'dir' ? '' : pvSize(e.size) + '　' + pvTime(e.mtime), dir: e.type === 'dir', entry: e }
+      })
+      if (res.path !== '/') rows.unshift({ label: '..', sub: '上一層', dir: true, up: true })
+    } else return []
+    if (f) rows = rows.filter(function (r) { return (r.label + ' ' + (r.sub || '')).toLowerCase().indexOf(f) >= 0 })
+    return rows
+  }
+  function pvRenderRows() {
+    var v = pv.view
+    if (!v || (v.kind !== 'list' && v.kind !== 'dir')) return
+    var rows = pvRows()
+    v.rows = rows
+    if (pv.sel >= rows.length) pv.sel = Math.max(0, rows.length - 1)
+    var body = pvBody()
+    var grid = v.kind === 'dir' && lsGet(PV_GRID_KEY, '0') === '1'
+    var list = el('div', 'adk-pv-rows' + (grid ? ' grid' : ''))
+    var selEl = null
+    rows.forEach(function (r, i) {
+      var row = el('div', 'adk-pv-row' + (i === pv.sel ? ' sel' : '') + (r.dir ? ' dir' : ''))
+      if (grid && !r.dir && pvKind(r.label) === 'image' && v.res.base) {
+        var img = el('img', 'adk-pv-thumb')
+        img.loading = 'lazy'
+        img.decoding = 'async'
+        img.alt = ''
+        img.src = v.res.base + encodeURIComponent(r.label)
+        row.appendChild(img)
+      } else {
+        row.appendChild(el('span', 'adk-pv-tag' + (r.dir ? ' dir' : ' k-' + pvKind(r.label)), r.up ? '↑' : pvTag(r.label, r.dir)))
+      }
+      var txt = el('span', 'adk-pv-rtxt')
+      txt.appendChild(el('span', 'adk-pv-rname', r.label))
+      if (r.sub) txt.appendChild(el('span', 'adk-pv-rsub', r.sub))
+      row.appendChild(txt)
+      if (r.src && r.src.length) row.appendChild(el('span', 'adk-pv-src', r.src.map(function (s) { return s === 'term' ? '終端機' : 'Chat' }).join('·')))
+      row.addEventListener('click', function () { pv.sel = i; pvActivate() })
+      if (i === pv.sel) selEl = row
+      list.appendChild(row)
+    })
+    if (!rows.length) {
+      var empty = v.kind === 'list'
+        ? (pv.filter ? '沒有符合的檔案' : '還沒有找到檔案名稱。agent 在終端機或 Chat 提到檔案路徑後，會出現在這裡。' +
+          (v.chat === false ? '\n（開啟 recall 後也會從 Chat 紀錄找；系統匣 →「啟用 Chat 檢視（recall）…」）' : ''))
+        : (pv.filter ? '沒有符合的項目' : '空的資料夾')
+      body.appendChild(el('div', 'adk-pv-empty', empty))
+    }
+    body.appendChild(list)
+    if (selEl) selEl.scrollIntoView({ block: 'nearest' })
+    var foot = []
+    if (v.kind === 'dir') {
+      foot.push((v.res.entries || []).length + ' 個項目' + (v.res.truncated ? '（只列前 2000 個）' : ''))
+      foot.push(pvButton(grid ? '清單' : '縮圖', '切換縮圖／清單（G）', function () { lsSet(PV_GRID_KEY, grid ? '0' : '1'); pvRenderRows() }))
+    } else {
+      foot.push(el('span', 'adk-pv-hint', 'Ctrl+點擊終端機裡的檔名也能開啟　·　Alt+O 開關面板'))
+    }
+    pvFoot(foot)
+  }
+  function pvMark() {
+    if (!pv.el) return
+    var rows = pv.el.querySelectorAll('.adk-pv-row')
+    for (var i = 0; i < rows.length; i++) rows[i].classList.toggle('sel', i === pv.sel)
+    if (rows[pv.sel]) rows[pv.sel].scrollIntoView({ block: 'nearest' })
+  }
+  function pvActivate() {
+    var v = pv.view
+    var r = v && v.rows && v.rows[pv.sel]
+    if (!r) return
+    if (v.kind === 'list') { pvOpenPath(r.item, v.ctx, { focus: true }); return }
+    if (r.up) { pvUp(); return }
+    var p = (v.res.path === '/' ? '' : v.res.path) + '/' + r.label
+    pvOpenPath({ path: p }, v.ctx, { focus: true })
+  }
+  function renderDir(v) {
+    var res = v.res
+    pvSetHead({ kind: 'dir', title: pvBase(res.path) + '/', loc: pvLocName(res.loc), path: res.path })
+    pv.sel = res.path === '/' ? 0 : (v.sel || 0)
+    pvRenderRows()
+  }
+  function pvUp() {
+    var v = pv.view
+    if (!v || !v.ctx) return
+    var path = v.kind === 'dir' ? pvDirname(v.res.path) : v.kind === 'file' ? pvDirname(v.res.path) : (v.ctx.cwd || '')
+    if (!path) return
+    var from = v.kind === 'dir' ? pvBase(v.res.path) : v.kind === 'file' ? v.res.name : ''
+    pvStat(v.ctx.loc, path, '').then(function (res) {
+      if (!res.ok || res.type !== 'dir') { pvOpenPath({ path: path }, v.ctx); return }
+      var view = { kind: 'dir', ctx: v.ctx, res: res }
+      pvGo(view, true)
+      if (from) {
+        var rows = pvRows()
+        rows.forEach(function (r, i) { if (r.label === from) pv.sel = i })
+        pvMark()
+      }
+      pvFocus()
+    })
+  }
+
+  // ---- viewers
+  function renderFile(v) {
+    var res = v.res
+    var kind = pvKind(res.name)
+    v.kindName = kind
+    pvSetHead({ kind: 'file', title: res.name, loc: pvLocName(res.loc), path: res.path })
+    pv.el.setAttribute('data-kind', kind)
+    var body = pvBody()
+    var src = pvWith(res.url, 't', res.mtime + '.' + (v.bust || 0))
+    var info = [pvSize(res.size), pvTime(res.mtime)]
+    var foot = []
+    if (kind === 'image') {
+      var wrap = el('div', 'adk-pv-img' + (v.actual ? ' actual' : ''))
+      var img = el('img')
+      img.alt = res.name
+      img.src = src
+      img.addEventListener('load', function () {
+        var dims = pv.el.querySelector('.adk-pv-dims')
+        if (dims) dims.textContent = img.naturalWidth + '×' + img.naturalHeight
+      })
+      img.addEventListener('error', function () { wrap.replaceChildren(el('div', 'adk-pv-empty', '圖片無法顯示（' + res.ctype + '）')) })
+      wrap.addEventListener('click', function () { v.actual = !v.actual; wrap.classList.toggle('actual', v.actual) })
+      wrap.title = '點擊切換：符合大小／原始大小'
+      wrap.appendChild(img)
+      body.appendChild(wrap)
+      foot.push(el('span', 'adk-pv-dims', ''))
+      foot.push(el('span', 'adk-pv-seq', ''))
+      pvSiblings(v)
+    } else if (kind === 'video') {
+      var vid = el('video', 'adk-pv-video')
+      vid.controls = true
+      vid.autoplay = true
+      vid.muted = true
+      vid.playsInline = true
+      vid.src = src
+      body.appendChild(vid)
+      foot.push(el('span', 'adk-pv-seq', ''))
+      pvSiblings(v)
+    } else if (kind === 'audio') {
+      var au = el('audio', 'adk-pv-audio')
+      au.controls = true
+      au.src = src
+      body.appendChild(au)
+    } else if (kind === 'pdf') {
+      var pf = el('iframe', 'adk-pv-frame')
+      pf.src = src
+      pf.title = res.name
+      body.appendChild(pf)
+    } else if (kind === 'html' && !v.source) {
+      var hf = el('iframe', 'adk-pv-frame white')
+      hf.setAttribute('sandbox', 'allow-scripts allow-popups allow-forms allow-modals')
+      hf.setAttribute('referrerpolicy', 'no-referrer')
+      hf.src = src
+      hf.title = res.name
+      body.appendChild(hf)
+      foot.push(pvButton('原始碼', '顯示 HTML 原始碼', function () { v.source = true; renderFile(v) }))
+    } else if (kind === 'binary') {
+      var box = el('div', 'adk-pv-msg')
+      box.appendChild(el('p', 'adk-pv-msg-t', '這種檔案（' + (pvExt(res.name) || '?').toUpperCase() + '）沒辦法在面板裡預覽。'))
+      box.appendChild(el('p', '', '可以按右上角「下載」存到 Windows，再用對應的程式開啟。'))
+      body.appendChild(box)
+    } else {
+      pvText(v, body, src, kind)
+      if (kind === 'html') foot.push(pvButton('預覽', '顯示網頁', function () { v.source = false; renderFile(v) }))
+      if (kind === 'markdown' || kind === 'notebook' || kind === 'csv') {
+        foot.push(pvButton(v.source ? '預覽' : '原始碼', '切換預覽／原始碼', function () { v.source = !v.source; renderFile(v) }))
+      }
+    }
+    foot.push(el('span', 'adk-pv-info', info.filter(Boolean).join('　·　')))
+    pvFoot(foot)
+  }
+  function pvSiblings(v) {
+    var res = v.res
+    var kind = pvKind(res.name)
+    pvDir(res.loc, pvDirname(res.path)).then(function (dir) {
+      if (pv.view !== v || !dir || !dir.ok || dir.type !== 'dir') return
+      var names = (dir.entries || []).filter(function (e) { return e.type !== 'dir' && pvKind(e.name) === kind })
+        .map(function (e) { return e.name }).sort(pvNat)
+      v.sibs = names
+      v.idx = names.indexOf(res.name)
+      pvSeqText(v)
+    })
+  }
+  function pvSeqText(v) {
+    var names = v.sibs || []
+    var s = pv.el.querySelector('.adk-pv-seq')
+    if (s && names.length > 1 && v.idx >= 0) s.textContent = (v.idx + 1) + ' / ' + names.length + '　← →'
+  }
+  function pvStep(d) {   // also works while the previous step is still loading, so held keys keep moving
+    var v = pv.view
+    if (!v || (v.kind !== 'file' && v.kind !== 'loading') || !v.sibs || !(v.idx >= 0) || v.sibs.length < 2) return
+    var i = (v.idx + d + v.sibs.length) % v.sibs.length
+    var dir = pvDirname(v.kind === 'file' ? v.res.path : v.path)
+    pvOpenPath({ path: (dir === '/' ? '' : dir) + '/' + v.sibs[i] }, v.ctx, { push: false, sibs: v.sibs, idx: i })
+  }
+  function pvText(v, body, src, kind) {
+    var res = v.res
+    var holder = el('div', 'adk-pv-empty', '讀取中…')
+    body.appendChild(holder)
+    var big = res.size > PV_TEXT_MAX
+    var req = fetch(src, { credentials: 'same-origin', cache: 'no-store', headers: big ? { Range: 'bytes=0-' + (PV_TEXT_MAX - 1) } : {} })
+      .then(function (r) { if (!r.ok && r.status !== 206) throw new Error('HTTP ' + r.status); return r.arrayBuffer() })
+    Promise.all([req, pvLoadMods()]).then(function (all) {
+      if (pv.view !== v) return
+      var bytes = new Uint8Array(all[0])
+      var m = all[1]
+      var head = bytes.subarray(0, 8192)
+      for (var i = 0; i < head.length; i++) {
+        if (head[i] === 0) { holder.textContent = '這看起來是二進位檔，沒辦法用文字顯示。可以按「下載」。'; return }
+      }
+      var text = new TextDecoder('utf-8').decode(bytes)
+      body.replaceChildren()
+      var node = el('div', 'adk-pv-vroot')
+      body.appendChild(node)
+      pv.vnode = node
+      var p = m.p
+      var vn = null
+      if (!v.source && kind === 'markdown') {
+        vn = p.html`<div class="cc-md adk-pv-md">${m.md(text)}</div>`
+      } else if (!v.source && kind === 'csv') {
+        vn = pvCsv(p, text, pvExt(res.name) === 'tsv' ? '\t' : ',')
+      } else if (!v.source && kind === 'notebook') {
+        vn = pvNotebook(p, m, text)
+      }
+      if (!vn) {
+        var lang = PV_LANG[pvExt(res.name)] || ''
+        if (kind === 'json' && text.length < 3000000) {
+          try { text = JSON.stringify(JSON.parse(text), null, 2) } catch (e) { /* show as is */ }
+          lang = 'json'
+        }
+        vn = pvCode(p, m, text, lang)
+      }
+      p.render(vn, node)
+      if (big) body.insertBefore(el('div', 'adk-pv-note', '檔案很大（' + pvSize(res.size) + '），只顯示前 2 MB。'), node)
+      if (v.line > 0) pvJump(body, v.line)
+    }).catch(function (e) {
+      if (pv.view === v) holder.textContent = '讀取失敗：' + (e && e.message)
+    })
+  }
+  function pvCode(p, m, text, lang) {
+    var lines = text.split('\n')
+    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop()
+    var nums = lines.map(function (_, i) { return i + 1 }).join('\n')
+    var code = lang && text.length <= 20000 ? m.hl(text, lang) : text
+    return p.html`<div class="adk-pv-code"><pre class="adk-pv-ln" aria-hidden="true">${nums}</pre><pre class="adk-pv-src"><code>${code}</code></pre></div>`
+  }
+  function pvJump(body, line) {
+    var src = body.querySelector('.adk-pv-src')
+    if (!src) return
+    var lh = parseFloat(getComputedStyle(src).lineHeight) || 18
+    var mark = el('div', 'adk-pv-lmark')
+    mark.style.top = (8 + (line - 1) * lh) + 'px'
+    mark.style.height = lh + 'px'
+    src.parentNode.appendChild(mark)
+    body.scrollTop = Math.max(0, (line - 1) * lh - body.clientHeight / 3)
+  }
+  function pvCsvRows(text, sep, max) {
+    var rows = [], row = [], cell = '', q = false
+    for (var i = 0; i < text.length && rows.length < max; i++) {
+      var c = text[i]
+      if (q) {
+        if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++ } else q = false } else cell += c
+      } else if (c === '"' && cell === '') q = true
+      else if (c === sep) { row.push(cell); cell = '' }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++
+        row.push(cell); rows.push(row); row = []; cell = ''
+      } else cell += c
+    }
+    if ((cell || row.length) && rows.length < max) { row.push(cell); rows.push(row) }
+    return rows
+  }
+  function pvCsv(p, text, sep) {
+    var rows = pvCsvRows(text, sep, 1001)
+    if (!rows.length) return null
+    var head = rows[0], rest = rows.slice(1, 1001)
+    return p.html`<div class="adk-pv-table"><table><thead><tr>${head.map(function (h) { return p.html`<th>${h}</th>` })}</tr></thead>
+      <tbody>${rest.map(function (r) { return p.html`<tr>${r.map(function (c) { return p.html`<td>${c}</td>` })}</tr>` })}</tbody></table>
+      ${rows.length > 1000 ? p.html`<div class="adk-pv-note">只顯示前 1000 列</div>` : null}</div>`
+  }
+  function pvNotebook(p, m, text) {
+    var nb
+    try { nb = JSON.parse(text) } catch (e) { return null }
+    if (!nb || !Array.isArray(nb.cells)) return null
+    var lang = ((nb.metadata && (nb.metadata.kernelspec || {}).language) || 'python').toLowerCase()
+    var join = function (s) { return Array.isArray(s) ? s.join('') : String(s || '') }
+    var cells = nb.cells.slice(0, 400).map(function (c) {
+      var src = join(c.source)
+      if (c.cell_type === 'markdown') return p.html`<div class="adk-nb-md cc-md">${m.md(src)}</div>`
+      if (c.cell_type !== 'code') return p.html`<pre class="adk-nb-raw">${src}</pre>`
+      var outs = (c.outputs || []).slice(0, 20).map(function (o) {
+        var d = o.data || {}
+        if (d['image/png']) return p.html`<img class="adk-nb-img" src=${'data:image/png;base64,' + join(d['image/png']).replace(/\s/g, '')}/>`
+        if (d['image/jpeg']) return p.html`<img class="adk-nb-img" src=${'data:image/jpeg;base64,' + join(d['image/jpeg']).replace(/\s/g, '')}/>`
+        if (o.output_type === 'stream') return p.html`<pre class="adk-nb-out">${join(o.text).slice(0, 20000)}</pre>`
+        if (o.output_type === 'error') return p.html`<pre class="adk-nb-out err">${(o.ename || '') + ': ' + (o.evalue || '')}</pre>`
+        if (d['text/plain']) return p.html`<pre class="adk-nb-out">${join(d['text/plain']).slice(0, 20000)}</pre>`
+        return null
+      })
+      var n = c.execution_count
+      return p.html`<div class="adk-nb-cell"><div class="adk-nb-in"><span class="adk-nb-n">[${n == null ? ' ' : n}]</span>
+        <pre class="adk-nb-code">${src.length <= 20000 ? m.hl(src, lang) : src}</pre></div>${outs}</div>`
+    })
+    return p.html`<div class="adk-nb">${cells}</div>`
+  }
+
+  // ---- header buttons
+  function pvCurUrl() { var v = pv.view; return v && v.kind === 'file' ? v.res.url : '' }
+  function pvReload() {
+    var v = pv.view
+    if (!v) return
+    pv.dirCache = {}
+    if (v.kind === 'file') { pvOpenPath({ path: v.res.path, line: v.line }, v.ctx, { push: false }); return }
+    if (v.kind === 'dir') { pvOpenPath({ path: v.res.path }, v.ctx, { push: false }); return }
+    if (v.kind === 'list') { v.sig = ''; pvGo(v, false) }
+  }
+  function pvDownload() {
+    var url = pvCurUrl()
+    if (!url) { toast('先開啟一個檔案'); return }
+    var a = el('a')
+    a.href = pvWith(url, 'dl', '1')
+    a.download = pv.view.res.name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+  function pvPopout() {
+    var url = pvCurUrl()
+    if (!url) { toast('先開啟一個檔案'); return }
+    var w = window.open(url, '_blank', 'noopener')
+    if (!w) toast('瀏覽器擋下了新視窗')
+  }
+
+  // ---- keyboard
+  function pvKey(e) {
+    var v = pv.view
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return    // agent-deck's palette
+    e.stopPropagation()             // agent-deck's single-key shortcuts (j/k/Enter/…) must not fire from here
+    if (!v) return
+    var tag = e.target && e.target.tagName
+    if ((tag === 'VIDEO' || tag === 'AUDIO') && e.key !== 'Escape') return
+    var inInput = e.target && e.target.classList && e.target.classList.contains('adk-pv-filter')
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      if (inInput && pv.filter) { e.target.value = ''; pv.filter = ''; pv.sel = 0; pvRenderRows(); return }
+      pvClose(true)
+      return
+    }
+    if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); pvUp(); return }
+    if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); pvBack(); return }
+    if (v.kind === 'list' || v.kind === 'dir') {
+      if (e.key === 'ArrowDown') { e.preventDefault(); pv.sel = Math.min((v.rows || []).length - 1, pv.sel + 1); pvMark() }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); pv.sel = Math.max(0, pv.sel - 1); pvMark() }
+      else if (e.key === 'PageDown') { e.preventDefault(); pv.sel = Math.min((v.rows || []).length - 1, pv.sel + 10); pvMark() }
+      else if (e.key === 'PageUp') { e.preventDefault(); pv.sel = Math.max(0, pv.sel - 10); pvMark() }
+      else if (e.key === 'Enter') { e.preventDefault(); pvActivate() }
+      else if (e.key === 'Backspace' && inInput && !pv.filter) { e.preventDefault(); if (v.kind === 'dir') pvUp(); else pvBack() }
+      else if ((e.key === 'g' || e.key === 'G') && e.ctrlKey && v.kind === 'dir') { e.preventDefault(); lsSet(PV_GRID_KEY, lsGet(PV_GRID_KEY, '0') === '1' ? '0' : '1'); pvRenderRows() }
+      return
+    }
+    if (inInput) return
+    if (v.kind === 'loading') v.kindName = pvKind(v.path)
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown' && v.kindName === 'image') { if (v.sibs) { e.preventDefault(); pvStep(1) } }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' && v.kindName === 'image') { if (v.sibs) { e.preventDefault(); pvStep(-1) } }
+    else if (e.key === 'Backspace') { e.preventDefault(); pvBack() }
+    else if (e.key === 'r' && e.ctrlKey) { e.preventDefault(); pvReload() }
+    else if (e.key === 'Enter' && v.kindName === 'image') { e.preventDefault(); v.actual = !v.actual; var w = pv.el.querySelector('.adk-pv-img'); if (w) w.classList.toggle('actual', v.actual) }
+  }
+  window.addEventListener('keydown', function (e) {
+    if (!(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyO')) return
+    if (sw.open) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!pv.open) { pvShowList(true); return }
+    if (pvFocused()) { pvClose(true); return }
+    pvFocus()
+  }, true)
+
+  // ------------------------------------------------------------------ 外觀 panel: theme, accent, fonts, sizes
+  // The CSS side (theme, accent, fonts, Chat size) is applied by appearance.js before the page paints;
+  // here: the panel (footer「Aa 外觀」or Alt+,) and the terminals (agent-deck's local ones + the remote one).
+  var AP = window.__adkAppearance || null
+  var ap = { el: null }
+
+  function apTermOptions(o) {
+    o = o || (AP ? AP.load() : null)
+    var opts = { fontFamily: 'IBM Plex Mono, Menlo, Consolas, monospace', fontSize: 13, lineHeight: 1, cursorStyle: 'block',
+      theme: { background: '#0b0f1a', foreground: '#d9e2ec', cursor: '#9ecbff' } }
+    if (!AP || !o) return opts
+    opts.fontFamily = AP.monoStack(o) || AP.TERM_DEFAULT_FONT
+    opts.fontSize = o.termSize
+    opts.lineHeight = o.termLine
+    opts.cursorStyle = o.termCursor
+    opts.theme = AP.termTheme(o)
+    return opts
+  }
+  function apTermCustom(o) {
+    var d = AP.DEFAULTS
+    return o.monoFont !== d.monoFont || o.termSize !== d.termSize || o.termLine !== d.termLine ||
+      o.termTheme !== d.termTheme || o.termCursor !== d.termCursor
+  }
+  // force=false: leave agent-deck's terminal exactly as it is unless something was customised
+  function apApplyTerm(term, force) {
+    if (!AP || !term || !term.options) return false
+    var o = AP.load()
+    if (!force && !apTermCustom(o)) return false
+    var opts = apTermOptions(o)
+    var changed = false
+    Object.keys(opts).forEach(function (k) {
+      var cur = term.options[k]
+      if (k === 'theme' ? JSON.stringify(cur || {}) !== JSON.stringify(opts[k]) : cur !== opts[k]) {
+        try { term.options[k] = opts[k]; changed = true } catch (e) { /* option not supported */ }
+      }
+    })
+    return changed
+  }
+  function apUpdateTerms() {
+    var any = false
+    pv.localTerms = pv.localTerms.filter(function (t) { return t.element && document.contains(t.element) })
+    pv.localTerms.forEach(function (t) { if (apApplyTerm(t, true)) any = true })
+    if (rterm.term && apApplyTerm(rterm.term, true)) setTimeout(fitTerminal, 30)
+    // agent-deck refits its terminal (and tells tmux the new size) on window resize
+    if (any) setTimeout(function () { window.dispatchEvent(new Event('resize')) }, 30)
+  }
+  function apSet(key, value, quiet) {   // quiet: keep the panel as it is (typing, dragging a slider)
+    var o = AP.load()
+    o[key] = value
+    AP.save(o)
+    AP.apply(AP.load())
+    if (/^(monoFont|monoFontCustom|termSize|termLine|termTheme|termCursor)$/.test(key)) apUpdateTerms()
+    if (!quiet) apRender()
+  }
+
+  function apRow(label, control, note) {
+    var row = el('div', 'adk-ap-row')
+    row.appendChild(el('label', 'adk-ap-label', label))
+    var box = el('div', 'adk-ap-ctl')
+    ;(Array.isArray(control) ? control : [control]).forEach(function (c) { if (c) box.appendChild(c) })
+    if (note) box.appendChild(el('div', 'adk-ap-note', note))
+    row.appendChild(box)
+    return row
+  }
+  function apSeg(key, items, cur) {
+    var g = el('div', 'adk-ap-seg')
+    items.forEach(function (it) {
+      var b = el('button', it[0] === cur ? 'on' : '', it[1])
+      b.type = 'button'
+      b.addEventListener('click', function () { apSet(key, it[0]) })
+      g.appendChild(b)
+    })
+    return g
+  }
+  function apSelect(key, items, cur) {
+    var s = el('select', 'adk-ap-select')
+    items.forEach(function (it) {
+      var op = el('option', '', it[1])
+      op.value = it[0]
+      if (it[0] === cur) op.selected = true
+      s.appendChild(op)
+    })
+    s.addEventListener('change', function () { apSet(key, s.value) })
+    return s
+  }
+  function apText(key, cur, placeholder) {
+    var i = el('input', 'adk-ap-input')
+    i.type = 'text'
+    i.value = cur || ''
+    i.placeholder = placeholder
+    i.spellcheck = false
+    var t = null
+    i.addEventListener('input', function () { clearTimeout(t); t = setTimeout(function () { apSet(key, i.value, true) }, 400) })
+    return i
+  }
+  function apRange(key, cur, min, max, step, unit) {
+    var wrap = el('div', 'adk-ap-range')
+    var r = el('input')
+    r.type = 'range'
+    r.min = min; r.max = max; r.step = step; r.value = cur
+    var fmt = function (v) { return (step < 1 && unit !== 'px' ? Number(v).toFixed(2) : v) + (unit || '') }
+    var out = el('span', 'adk-ap-val', fmt(cur))
+    var t = null
+    r.addEventListener('input', function () {      // live preview while dragging (or pressing ← →)
+      out.textContent = fmt(r.value)
+      clearTimeout(t)
+      t = setTimeout(function () { apSet(key, Number(r.value), true) }, 120)
+    })
+    wrap.appendChild(r)
+    wrap.appendChild(out)
+    return wrap
+  }
+  function apSection(title) { return el('div', 'adk-ap-sec', title) }
+
+  function apRender() {
+    if (!ap.el || !AP) return
+    var o = AP.load()
+    var body = el('div', 'adk-ap-body')
+    body.appendChild(apRow('主題', apSeg('theme', [['dark', '深色'], ['light', '淺色'], ['system', '跟隨 Windows']], o.theme)))
+    var sw = el('div', 'adk-ap-swatches')
+    AP.ACCENTS.forEach(function (a) {
+      var b = el('button', 'adk-ap-swatch' + (a[0] === o.accent ? ' on' : '') + (a[0] ? '' : ' auto'))
+      b.type = 'button'
+      b.title = a[1]
+      if (a[0]) b.style.background = a[0]
+      else b.textContent = 'A'
+      b.addEventListener('click', function () { apSet('accent', a[0]) })
+      sw.appendChild(b)
+    })
+    var pick = el('input', 'adk-ap-color')
+    pick.type = 'color'
+    pick.title = '自訂顏色'
+    pick.value = o.accent || '#7aa2f7'
+    pick.addEventListener('change', function () { apSet('accent', pick.value) })
+    sw.appendChild(pick)
+    body.appendChild(apRow('強調色', sw))
+    var uiSel = apSelect('uiFont', AP.UI_FONTS.concat([['custom', '自訂…']]), o.uiFont)
+    body.appendChild(apRow('介面字型', [uiSel, o.uiFont === 'custom' ? apText('uiFontCustom', o.uiFontCustom, '字型名稱，例如 Microsoft JhengHei UI') : null]))
+    var monoSel = apSelect('monoFont', AP.MONO_FONTS.concat([['custom', '自訂…']]), o.monoFont)
+    body.appendChild(apRow('等寬字型', [monoSel, o.monoFont === 'custom' ? apText('monoFontCustom', o.monoFontCustom, '字型名稱，例如 Cascadia Mono') : null],
+      '終端機、程式碼與路徑都用這個字型；字型要先安裝在 Windows 上'))
+    body.appendChild(apRow('Chat／預覽文字', apRange('chatSize', o.chatSize, 11, 20, 0.5, 'px')))
+    body.appendChild(apSection('終端機'))
+    body.appendChild(apRow('字體大小', apRange('termSize', o.termSize, 9, 28, 1, 'px')))
+    body.appendChild(apRow('行高', apRange('termLine', o.termLine, 1, 1.8, 0.05, '')))
+    body.appendChild(apRow('配色', apSelect('termTheme', AP.TERM_THEMES, o.termTheme),
+      o.termTheme && /light/.test(o.termTheme) ? '淺色配色時，可在 Claude Code 用 /config 把 Theme 改成 Light，文字比較清楚' : ''))
+    body.appendChild(apRow('游標', apSeg('termCursor', [['block', '方塊'], ['bar', '直線'], ['underline', '底線']], o.termCursor)))
+    body.appendChild(apSection('上方分頁與狀態列'))
+    var tabsBox = el('div', 'adk-ap-checks')
+    AP.TABS.forEach(function (t) {
+      var lab = el('label', 'adk-ap-check')
+      var cb = el('input')
+      cb.type = 'checkbox'
+      cb.checked = o.hiddenTabs.indexOf(t[0]) < 0
+      cb.addEventListener('change', function () {
+        var cur = AP.load().hiddenTabs.filter(function (x) { return x !== t[0] })
+        if (!cb.checked) cur.push(t[0])
+        apSet('hiddenTabs', cur, true)
+      })
+      lab.appendChild(cb)
+      lab.appendChild(document.createTextNode(' ' + t[1] + (t[0] === 'search' ? '（對話搜尋）' : '')))
+      tabsBox.appendChild(lab)
+    })
+    body.appendChild(apRow('顯示的分頁', tabsBox, 'Conductor、Watchers 在網頁版只有說明頁（要用指令或終端機版），預設隱藏'))
+    var usLab = el('label', 'adk-ap-check')
+    var usCb = el('input')
+    usCb.type = 'checkbox'
+    usCb.checked = o.showUsage
+    usCb.addEventListener('change', function () { apSet('showUsage', usCb.checked, true); if (usCb.checked) usLoad(true) })
+    usLab.appendChild(usCb)
+    usLab.appendChild(document.createTextNode(' 顯示 Claude／Codex 訂閱用量'))
+    body.appendChild(apRow('狀態列', usLab))
+    body.appendChild(apSection('其他'))
+    var tips = el('div', 'adk-ap-tips')
+    tips.innerHTML = '整體縮放（整個視窗放大縮小）：<kbd>Ctrl</kbd> + 滑鼠滾輪，或 <kbd>Ctrl</kbd>+<kbd>+</kbd>／<kbd>Ctrl</kbd>+<kbd>−</kbd>／<kbd>Ctrl</kbd>+<kbd>0</kbd>，Edge 會記住。'
+    body.appendChild(tips)
+    var tw = el('button', 'adk-ap-btn2', 'agent-deck 的密度、右側欄…')
+    tw.type = 'button'
+    tw.title = '開啟 agent-deck 內建的 Tweaks'
+    tw.addEventListener('click', function () {
+      var b = document.querySelector('.topbar button[aria-label="Tweaks"]')
+      if (b) { apClose(false); b.click() } else toast('找不到 agent-deck 的 Tweaks 按鈕')
+    })
+    var reset = el('button', 'adk-ap-btn2 warn', '全部還原預設')
+    reset.type = 'button'
+    reset.addEventListener('click', function () {
+      try { localStorage.removeItem(AP.KEY) } catch (e) { /* ignore */ }
+      AP.apply(AP.load())
+      apUpdateTerms()
+      apRender()
+      toast('已還原預設外觀')
+    })
+    var act = el('div', 'adk-ap-actions')
+    act.appendChild(tw)
+    act.appendChild(reset)
+    body.appendChild(act)
+    var old = ap.el.querySelector('.adk-ap-body')
+    var scroll = old ? old.scrollTop : 0
+    if (old) old.replaceWith(body); else ap.el.appendChild(body)
+    body.scrollTop = scroll
+  }
+  function apOpen() {
+    if (!AP) { toast('外觀設定需要新版的背景程式：系統匣 →「重新啟動」'); return }
+    if (!ap.el) {
+      ap.el = el('div', 'adk-ap')
+      ap.el.setAttribute('role', 'dialog')
+      ap.el.setAttribute('aria-label', '外觀設定')
+      ap.el.tabIndex = -1
+      var head = el('div', 'adk-ap-head')
+      head.appendChild(el('span', 'adk-ap-title', 'Aa 外觀'))
+      head.appendChild(el('span', 'adk-ap-hint', '改了馬上套用，會自動記住'))
+      var x = el('button', 'adk-ap-x', '✕')
+      x.type = 'button'
+      x.title = '關閉（Esc／Alt+,）'
+      x.addEventListener('click', function () { apClose(true) })
+      head.appendChild(x)
+      ap.el.appendChild(head)
+      ap.el.addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return
+        e.stopPropagation()                 // keep agent-deck's single-key shortcuts out of the panel
+        if (e.key === 'Escape') { e.preventDefault(); apClose(true) }
+      })
+      document.body.appendChild(ap.el)
+    }
+    apRender()
+    ap.el.hidden = false
+    var first = ap.el.querySelector('.adk-ap-seg button.on') || ap.el
+    first.focus()
+  }
+  function apClose(refocus) {
+    if (!ap.el || ap.el.hidden) return
+    ap.el.hidden = true
+    if (refocus) setTimeout(focusCurrent, 50)
+  }
+  function apToggle() { if (ap.el && !ap.el.hidden) apClose(true); else apOpen() }
+  window.addEventListener('keydown', function (e) {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'Comma' && !sw.open) {
+      e.preventDefault()
+      e.stopPropagation()
+      apToggle()
+    }
+  }, true)
+
+  // ------------------------------------------------------------------ top tabs: tag them so 外觀 can hide some
+  var TAB_IDS = { 'command center': 'command-center', fleet: 'fleet', terminal: 'terminal', mcps: 'mcp', skills: 'skills',
+    conductor: 'conductor', watchers: 'watchers', costs: 'costs', search: 'search', archived: 'archived' }
+  function tagTabs() {
+    var tabs = document.querySelectorAll('.top-tabs > .top-tab:not([data-adk-tab])')
+    for (var i = 0; i < tabs.length; i++) {
+      var label = (tabs[i].textContent || '').replace(/\d+\s*$/, '').trim().toLowerCase()
+      if (TAB_IDS[label]) tabs[i].setAttribute('data-adk-tab', TAB_IDS[label])
+    }
+  }
+  // the Search tab opens the conversation search instead of agent-deck's title filter
+  document.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest && e.target.closest('.top-tab[data-adk-tab="search"]')
+    if (!t) return
+    e.preventDefault()
+    e.stopPropagation()
+    srOpen()
+  }, true)
+
+  // ------------------------------------------------------------------ conversation search (Ctrl+Shift+F)
+  // `agent-deck recall search` on this machine and on every remote (one request each, shown as they
+  // arrive), plus a literal search of the transcript files for CJK words (the index splits on spaces).
+  var sr = { el: null, q: '', seq: 0, results: {}, items: [], sel: 0, timer: null, locs: [] }
+  function srLocs() {
+    var out = [{ loc: '_local', label: '本機' }]
+    var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+    rs.forEach(function (r) { if (r && r.name) out.push({ loc: r.name, label: r.name, offline: !r.online }) })
+    return out
+  }
+  function srAgo(t) {
+    if (!t) return ''
+    var d = Date.now() / 1000 - t
+    if (d < 90) return '剛剛'
+    if (d < 3600) return Math.round(d / 60) + ' 分鐘前'
+    if (d < 86400) return Math.round(d / 3600) + ' 小時前'
+    if (d < 86400 * 30) return Math.round(d / 86400) + ' 天前'
+    return pvTime(t).slice(0, 10)
+  }
+  function srTerms(q) {
+    return q.split(/\s+/).map(function (w) { return w.replace(/^"|"$|\*$/g, '') })
+      .filter(function (w) { return w && !/^(AND|OR|NOT)$/.test(w) })
+  }
+  function srMark(text, terms) {
+    var frag = document.createDocumentFragment()
+    if (!terms.length) { frag.appendChild(document.createTextNode(text)); return frag }
+    var re = new RegExp('(' + terms.map(function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }).join('|') + ')', 'ig')
+    var last = 0, m
+    while ((m = re.exec(text))) {
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)))
+      frag.appendChild(el('mark', '', m[0]))
+      last = m.index + m[0].length
+      if (!m[0].length) re.lastIndex++
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)))
+    return frag
+  }
+  function srLive(loc, deck) {
+    if (!deck) return null
+    if (loc === '_local') {
+      for (var i = 0; i < localSessions.length; i++) if (localSessions[i].id === deck) return { kind: 'local', id: deck, key: 'l:' + deck }
+      return null
+    }
+    var f = findRemote(loc, deck)
+    return f && f.session ? { kind: 'remote', name: loc, id: deck, key: 'r:' + loc + '/' + deck } : null
+  }
+  function srOpen() {
+    if (!sr.el) {
+      sr.el = el('div', 'adk-search')
+      sr.el.addEventListener('mousedown', function (e) { if (e.target === sr.el) srClose(false) })
+      var box = el('div', 'adk-sr-box')
+      box.setAttribute('role', 'dialog')
+      box.setAttribute('aria-label', '搜尋對話')
+      var head = el('div', 'adk-sr-head')
+      var input = el('input', 'adk-sr-input')
+      input.type = 'search'
+      input.spellcheck = false
+      input.placeholder = '搜尋所有對話（本機＋遠端）：檔名、函式、錯誤訊息、中文關鍵字…'
+      input.addEventListener('input', function () {
+        clearTimeout(sr.timer)
+        sr.timer = setTimeout(function () { srSearch(input.value) }, 450)
+      })
+      head.appendChild(input)
+      box.appendChild(head)
+      box.appendChild(el('div', 'adk-sr-status'))
+      box.appendChild(el('div', 'adk-sr-list'))
+      var foot = el('div', 'adk-sr-foot')
+      foot.innerHTML = '<kbd>↑</kbd><kbd>↓</kbd> 選擇　<kbd>Enter</kbd> 跳到 session　<kbd>Shift</kbd>+<kbd>Enter</kbd> 跳過去並切到 Chat　<kbd>Esc</kbd> 關閉' +
+        '<br>英文詞、檔名、錯誤訊息用 agent-deck 的對話索引；含中文時另外逐字比對對話紀錄。'
+      box.appendChild(foot)
+      box.addEventListener('keydown', srKey)
+      sr.el.appendChild(box)
+    }
+    if (!sr.el.parentNode) document.body.appendChild(sr.el)
+    var input2 = sr.el.querySelector('.adk-sr-input')
+    input2.focus()
+    input2.select()
+    srRender()
+  }
+  function srClose(refocus) {
+    if (!sr.el || !sr.el.parentNode) return
+    sr.el.remove()
+    if (refocus) setTimeout(focusCurrent, 60)
+  }
+  function srSearch(q) {
+    q = String(q || '').trim()
+    sr.q = q
+    var seq = ++sr.seq
+    sr.results = {}
+    sr.sel = 0
+    sr.locs = srLocs()
+    if (q.length < 2) { srRender(); return }
+    sr.locs.forEach(function (L) {
+      if (L.offline) { sr.results[L.loc] = { state: 'error', error: '離線' }; return }
+      sr.results[L.loc] = { state: 'busy' }
+      fetch('/__adk/recall?loc=' + encodeURIComponent(L.loc) + '&q=' + encodeURIComponent(q), { credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) {
+          if (r.status === 404) return { ok: false, error: '需要新版的背景程式（系統匣 →「重新啟動」）' }
+          return r.json()
+        })
+        .then(function (d) {
+          if (seq !== sr.seq) return
+          sr.results[L.loc] = { state: d.ok ? 'done' : 'error', hits: d.hits || [], error: d.error || '', ms: d.elapsed_ms, exact: d.exact }
+          srRender()
+        })
+        .catch(function (e) {
+          if (seq !== sr.seq) return
+          sr.results[L.loc] = { state: 'error', error: String(e && e.message || e) }
+          srRender()
+        })
+    })
+    srRender()
+  }
+  function srErrText(err) {
+    if (/recall/i.test(err) && /(disabled|enabled = false|not enabled)/i.test(err)) return 'recall 未開啟'
+    if (/predates|unknown recall|unknown command/i.test(err)) return 'agent-deck 版本太舊'
+    if (/permission denied|ssh|timeout/i.test(err)) return '連不上'
+    return err.slice(0, 60)
+  }
+  function srRender() {
+    if (!sr.el) return
+    var status = sr.el.querySelector('.adk-sr-status')
+    var list = sr.el.querySelector('.adk-sr-list')
+    status.replaceChildren()
+    var items = []
+    ;(sr.locs.length ? sr.locs : srLocs()).forEach(function (L) {
+      var r = sr.results[L.loc]
+      if (!r) return
+      var chip = el('span', 'adk-sr-chip ' + r.state)
+      var n = r.hits ? r.hits.length : 0
+      chip.textContent = L.label + (r.state === 'busy' ? ' …' : r.state === 'done' ? ' ' + n : ' ✕')
+      chip.title = r.state === 'error' ? (r.error || '失敗') : r.state === 'done' ? n + ' 個結果' + (r.ms ? '，' + r.ms + ' ms' : '') + (r.exact ? '（含逐字比對）' : '') : '搜尋中…'
+      if (r.state === 'error') chip.textContent += ' ' + srErrText(r.error || '')
+      status.appendChild(chip)
+      ;(r.hits || []).forEach(function (h) { items.push({ loc: L.loc, label: L.label, h: h }) })
+    })
+    items.sort(function (a, b) {
+      if (a.h.card_hit !== b.h.card_hit) return a.h.card_hit ? -1 : 1
+      return (b.h.ended_at || 0) - (a.h.ended_at || 0)
+    })
+    sr.items = items
+    if (sr.sel >= items.length) sr.sel = Math.max(0, items.length - 1)
+    list.replaceChildren()
+    var terms = srTerms(sr.q)
+    if (!items.length) {
+      var busy = Object.keys(sr.results).some(function (k) { return sr.results[k].state === 'busy' })
+      list.appendChild(el('div', 'adk-sr-empty', sr.q.length < 2 ? '輸入至少 2 個字開始搜尋' : busy ? '搜尋中…' : '沒有找到。可以換個關鍵字，例如檔名或英文詞。'))
+      return
+    }
+    items.forEach(function (it, i) {
+      var h = it.h
+      var live = srLive(it.loc, h.deck_id)
+      var row = el('div', 'adk-sr-row' + (i === sr.sel ? ' sel' : '') + (live ? '' : ' gone'))
+      var top = el('div', 'adk-sr-top')
+      top.appendChild(el('span', 'adk-sr-title', h.title || (h.cwd ? pvBase(h.cwd) : '(未命名)')))
+      top.appendChild(el('span', 'adk-sr-where' + (it.loc === '_local' ? '' : ' remote'), it.label))
+      var meta = [h.harness, srAgo(h.ended_at), h.card_hit ? '標題／標記符合' : '', h.body_hits ? h.body_hits + ' 則訊息' : '',
+        h.exact ? '逐字' : '', live ? '' : 'session 已不在']
+      top.appendChild(el('span', 'adk-sr-meta', meta.filter(Boolean).join(' · ')))
+      row.appendChild(top)
+      if (h.snippet) { var sn = el('div', 'adk-sr-snip'); sn.appendChild(srMark(h.snippet, terms)); row.appendChild(sn) }
+      if (h.cwd) row.appendChild(el('div', 'adk-sr-cwd', h.cwd))
+      row.addEventListener('mouseenter', function () { if (sr.sel !== i) { sr.sel = i; srMarkSel() } })
+      row.addEventListener('click', function (e) { sr.sel = i; srGo(e.shiftKey) })
+      list.appendChild(row)
+    })
+    srMarkSel()
+  }
+  function srMarkSel() {
+    var rows = sr.el ? sr.el.querySelectorAll('.adk-sr-row') : []
+    for (var i = 0; i < rows.length; i++) rows[i].classList.toggle('sel', i === sr.sel)
+    if (rows[sr.sel]) rows[sr.sel].scrollIntoView({ block: 'nearest' })
+  }
+  function srGo(chat) {
+    var it = sr.items[sr.sel]
+    if (!it) return
+    var live = srLive(it.loc, it.h.deck_id)
+    srClose(false)
+    if (live) {
+      goTo(live)
+      if (chat) setTimeout(function () { setView('chat') }, 400)
+      return
+    }
+    toast('這段對話的 session 已經不在了' + (it.h.cwd ? '，改開它的工作目錄' : ''))
+    if (it.h.cwd) pvOpenPath({ path: it.h.cwd }, { loc: it.loc, cwd: '', where: it.label, title: it.h.title || '', key: 'search', id: '' })
+  }
+  function srKey(e) {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return
+    e.stopPropagation()
+    if (e.key === 'Escape') { e.preventDefault(); srClose(true) }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); sr.sel = Math.min(sr.items.length - 1, sr.sel + 1); srMarkSel() }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sr.sel = Math.max(0, sr.sel - 1); srMarkSel() }
+    else if (e.key === 'Enter') {
+      e.preventDefault()
+      var input = sr.el.querySelector('.adk-sr-input')
+      if (input.value.trim() !== sr.q) { clearTimeout(sr.timer); srSearch(input.value); return }
+      srGo(e.shiftKey)
+    }
+  }
+  window.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyF') {
+      e.preventDefault()
+      e.stopPropagation()
+      if (sr.el && sr.el.parentNode) srClose(true); else srOpen()
+    }
+  }, true)
+
+  // ------------------------------------------------------------------ quota in the status bar (Claude / Codex)
+  var us = { data: null, timer: null, chip: null, pop: null }
+  function usLoad(refresh) {
+    clearTimeout(us.timer)
+    if (!AP || !AP.load().showUsage) { us.timer = setTimeout(function () { usLoad(false) }, 60000); return }
+    fetch('/__adk/usage' + (refresh ? '?refresh=1' : ''), { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) { if (d && d.machines) { us.data = d; usRender() } })
+      .catch(function () { /* keep the last numbers */ })
+      .then(function () { us.timer = setTimeout(function () { usLoad(false) }, document.visibilityState === 'visible' ? 60000 : 300000) })
+  }
+  // per provider: the freshest snapshot among all machines (a subscription is per account, not per machine)
+  function usBest() {
+    var best = {}
+    var now = (us.data && us.data.now) || Date.now() / 1000
+    ;(us.data ? us.data.machines : []).forEach(function (m) {
+      (m.providers || []).forEach(function (p) {
+        if (!p || !p.id || !p.windows || !p.windows.length) return
+        if (!best[p.id] || (p.updated_at || 0) > (best[p.id].p.updated_at || 0)) best[p.id] = { p: p, loc: m.loc }
+      })
+    })
+    return { best: best, now: now }
+  }
+  function usPct(w, now) { return w.resets_at && w.resets_at <= now ? 0 : Math.round(w.used_percentage || 0) }
+  function usLevel(p) { return p >= 90 ? 'high' : p >= 70 ? 'warn' : 'ok' }
+  function usIn(sec) {
+    if (sec <= 0) return '已重置'
+    var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60)
+    return (d ? d + ' 天 ' : '') + (h ? h + ' 小時 ' : '') + (!d ? m + ' 分' : '') + '後重置'
+  }
+  function usRender() {
+    var footer = document.querySelector('.app .footer')
+    if (!footer || !AP) return
+    if (!us.chip) {
+      us.chip = el('button', 'fkbd adk-usage')
+      us.chip.type = 'button'
+      us.chip.addEventListener('click', function (e) { e.stopPropagation(); usToggle() })
+    }
+    var ap = footer.querySelector(':scope > .adk-ap-btn')
+    if (us.chip.parentNode !== footer || (ap && us.chip.nextElementSibling !== ap)) footer.insertBefore(us.chip, ap || footer.querySelector(':scope > .adk-ver'))
+    var b = usBest()
+    var ids = Object.keys(b.best).sort(function (x, y) { return (x === 'claude' ? 0 : x === 'codex' ? 1 : 2) - (y === 'claude' ? 0 : y === 'codex' ? 1 : 2) })
+    us.chip.replaceChildren()
+    var worst = 0
+    if (!ids.length) {
+      us.chip.appendChild(el('span', 'adk-us-none', us.data ? '用量 —' : '用量 …'))
+    }
+    ids.forEach(function (id, i) {
+      var p = b.best[id].p
+      if (i) us.chip.appendChild(el('span', 'adk-us-sep', '｜'))
+      us.chip.appendChild(el('span', 'adk-us-name' + (p.stale ? ' stale' : ''), p.label || id))
+      p.windows.slice(0, 2).forEach(function (w) {
+        var pct = usPct(w, b.now)
+        worst = Math.max(worst, pct)
+        us.chip.appendChild(el('span', 'adk-us-win ' + usLevel(pct), (w.label || '') + ' ' + pct + '%'))
+      })
+    })
+    us.chip.title = ids.length ? '訂閱方案的用量（點一下看各機器的詳細資料與重置時間）' : '還沒有用量資料，點一下看怎麼開啟'
+    us.chip.setAttribute('data-level', usLevel(worst))
+    if (us.pop) usPopRender()
+  }
+  function usToggle() {
+    if (us.pop) { us.pop.remove(); us.pop = null; return }
+    us.pop = el('div', 'adk-us-pop')
+    us.pop.addEventListener('click', function (e) { e.stopPropagation() })
+    document.body.appendChild(us.pop)
+    usPopRender()
+    usLoad(true)
+  }
+  document.addEventListener('click', function () { if (us.pop) { us.pop.remove(); us.pop = null } })
+  function usPopRender() {
+    var pop = us.pop
+    if (!pop) return
+    pop.replaceChildren()
+    var head = el('div', 'adk-us-head')
+    head.appendChild(el('span', 'adk-us-ptitle', '訂閱用量'))
+    var rf = el('button', 'adk-us-btn', '↻')
+    rf.type = 'button'
+    rf.title = '重新讀取'
+    rf.addEventListener('click', function () { usLoad(true) })
+    head.appendChild(rf)
+    pop.appendChild(head)
+    var now = (us.data && us.data.now) || Date.now() / 1000
+    var any = false
+    ;(us.data ? us.data.machines : []).forEach(function (m) {
+      var sec = el('div', 'adk-us-machine')
+      sec.appendChild(el('div', 'adk-us-mname', m.loc === '_local' ? '本機（WSL）' : m.loc))
+      if (!m.providers || !m.providers.length) {
+        sec.appendChild(el('div', 'adk-us-empty', m.error ? '讀不到：' + m.error : '沒有資料'))
+      }
+      ;(m.providers || []).forEach(function (p) {
+        any = true
+        var pr = el('div', 'adk-us-prov')
+        pr.appendChild(el('div', 'adk-us-pname', (p.label || p.id) + (p.plan ? '（' + p.plan + '）' : '') + '　' + srAgo(p.updated_at) + '更新' + (p.stale ? '（較舊）' : '')))
+        p.windows.forEach(function (w) {
+          var pct = usPct(w, now)
+          var line = el('div', 'adk-us-line')
+          line.appendChild(el('span', 'adk-us-wl', w.label || w.kind))
+          var bar = el('span', 'adk-us-bar')
+          var fill = el('span', 'adk-us-fill ' + usLevel(pct))
+          fill.style.width = Math.min(100, pct) + '%'
+          bar.appendChild(fill)
+          line.appendChild(bar)
+          line.appendChild(el('span', 'adk-us-pct', pct + '%'))
+          line.appendChild(el('span', 'adk-us-reset', w.resets_at ? usIn(w.resets_at - now) : ''))
+          pr.appendChild(line)
+        })
+        sec.appendChild(pr)
+      })
+      pop.appendChild(sec)
+    })
+    var help = el('div', 'adk-us-help')
+    help.innerHTML = (any ? '' : '<b>還沒有用量資料。</b><br>') +
+      'Claude：在跑 Claude Code 的那台機器（WSL 或 server）執行一次 <code>agent-deck hooks install</code>，之後 Claude Code 每次更新狀態列就會記錄。<br>' +
+      'Codex：自動讀取最近 7 天的 Codex 對話紀錄，不用設定。<br>同一個帳號在多台機器上時，狀態列顯示最新的那一筆。'
+    pop.appendChild(help)
+  }
+
+  // ------------------------------------------------------------------ tables: copy as Markdown / Excel
+  // Agents' tables look right in the terminal (box drawing) but copy badly; the Markdown source looks bad
+  // in the terminal. Keep the terminal look and convert when copying: terminal selections of a box table,
+  // Chat tables, or Alt+M on whatever table text is in the clipboard.
+  function tbWidth(str) {
+    var w = 0
+    for (var i = 0; i < str.length; i++) {
+      var c = str.codePointAt(i)
+      if (c > 0xffff) i++
+      if ((c >= 0x300 && c <= 0x36f) || c === 0x200b || c === 0xfe0f || (c >= 0x200c && c <= 0x200f)) continue
+      if ((c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) ||
+          (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) ||
+          (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd) ||
+          [0x231a, 0x231b, 0x23e9, 0x23ea, 0x23eb, 0x23ec, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x26a1, 0x26aa, 0x26ab,
+            0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26d4, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26fa, 0x26fd, 0x2705, 0x270a, 0x270b,
+            0x2728, 0x274c, 0x274e, 0x2753, 0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27b0, 0x27bf, 0x2b1b, 0x2b1c,
+            0x2b50, 0x2b55].indexOf(c) >= 0) w += 2
+      else w += 1
+    }
+    return w
+  }
+  var TB_BORDER = /^[\s─━═\-+┌┐└┘├┤┬┴┼╭╮╰╯╞╡╪╒╕╘╛╓╖╙╜╟╢╫╤╧┏┓┗┛┣┫┳┻╋:|│┃║]*$/
+  // box-drawing (│ ┼ ─), ASCII (+---+ / | a |) or Markdown pipe tables -> { head, rows, align }
+  function tbParse(text) {
+    var lines = String(text || '').replace(/\r/g, '').split('\n').map(function (l) { return l.replace(/\s+$/, '') }).filter(function (l) { return l.trim() })
+    if (lines.length < 2) return null
+    var sepRe = /[│┃║|]/
+    var dataLines = 0
+    lines.forEach(function (l) { if (!TB_BORDER.test(l) && sepRe.test(l)) dataLines++ })
+    if (dataLines < 2 && !(dataLines >= 1 && lines.some(function (l) { return /[─━═]/.test(l) }))) return null
+    var groups = [], cur = null, between = 0, pending = false, align = null
+    lines.forEach(function (l) {
+      if (TB_BORDER.test(l)) {
+        if (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(l) && !align) {   // Markdown alignment row
+          align = l.trim().replace(/^\||\|$/g, '').split('|').map(function (c) {
+            c = c.trim()
+            return /^:-+:$/.test(c) ? 'center' : /-+:$/.test(c) ? 'right' : /^:-+/.test(c) ? 'left' : ''
+          })
+        }
+        if (cur) { groups.push(cur); cur = null; pending = true }
+        return
+      }
+      if (!sepRe.test(l)) return
+      var body = l.trim()
+      var cells = /[│┃║]/.test(body)
+        ? body.replace(/^[│┃║]/, '').replace(/[│┃║]$/, '').split(/[│┃║]/)
+        : body.replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/)
+      cells = cells.map(function (c) { return c.trim().replace(/\\\|/g, '|') })
+      if (!cur) { cur = []; if (pending) between++ }
+      pending = false
+      cur.push(cells)
+    })
+    if (cur) groups.push(cur)
+    if (!groups.length) return null
+    // Box tables that draw a line between every row: the lines of one group are one row whose cells
+    // wrapped. Otherwise only the header is ruled off and every line is a row.
+    var everyRow = groups.length >= 3 && between >= groups.length - 1
+    var rows = []
+    groups.forEach(function (g, gi) {
+      var merge = g.length > 1 && (everyRow || (gi === 0 && groups.length > 1))
+      if (!merge) { g.forEach(function (c) { rows.push(c) }); return }
+      var n = Math.max.apply(null, g.map(function (c) { return c.length }))
+      var merged = []
+      for (var i = 0; i < n; i++) {
+        var parts = g.map(function (c) { return c[i] || '' }).filter(Boolean)
+        merged.push(parts.reduce(function (a, b) {
+          if (!a) return b
+          return /[　-鿿＀-￯]$/.test(a) || /^[　-鿿＀-￯]/.test(b) ? a + b : a + ' ' + b
+        }, ''))
+      }
+      rows.push(merged)
+    })
+    var cols = Math.max.apply(null, rows.map(function (r) { return r.length }))
+    if (cols < 2 || rows.length < 2) return null
+    rows = rows.map(function (r) { while (r.length < cols) r.push(''); return r })
+    return { head: rows[0], rows: rows.slice(1), align: align || [] }
+  }
+  function tbMarkdown(t) {
+    var all = [t.head].concat(t.rows).map(function (r) { return r.map(function (c) { return String(c).replace(/\|/g, '\\|').replace(/\n/g, '<br>') }) })
+    var widths = t.head.map(function (_, i) { return Math.max(3, Math.max.apply(null, all.map(function (r) { return tbWidth(r[i] || '') }))) })
+    var pad = function (s, i) {
+      var gap = widths[i] - tbWidth(s), a = t.align[i]
+      if (a === 'right') return ' '.repeat(gap) + s
+      if (a === 'center') return ' '.repeat(Math.floor(gap / 2)) + s + ' '.repeat(Math.ceil(gap / 2))
+      return s + ' '.repeat(gap)
+    }
+    var line = function (r) { return '| ' + r.map(pad).join(' | ') + ' |' }
+    var sep = '| ' + widths.map(function (w, i) {
+      var a = t.align[i]
+      return a === 'center' ? ':' + '-'.repeat(w - 2) + ':' : a === 'right' ? '-'.repeat(w - 1) + ':' : a === 'left' ? ':' + '-'.repeat(w - 1) : '-'.repeat(w)
+    }).join(' | ') + ' |'
+    return [line(all[0]), sep].concat(all.slice(1).map(line)).join('\n')
+  }
+  function tbTsv(t) {
+    return [t.head].concat(t.rows).map(function (r) {
+      return r.map(function (c) { c = String(c).replace(/[`*~]/g, ''); return /[\t\n"]/.test(c) ? '"' + c.replace(/"/g, '""') + '"' : c }).join('\t')
+    }).join('\n')
+  }
+  function tbCopy(text, msg) {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) { toast('這個視窗不能寫入剪貼簿'); return }
+    navigator.clipboard.writeText(text).then(function () { toast(msg) }, function () { toast('無法寫入剪貼簿') })
+  }
+  // Chat: a small toolbar on every rendered table (cells keep `code`, **bold**, links)
+  function tbCellMd(node) {
+    var out = ''
+    node.childNodes.forEach(function (n) {
+      if (n.nodeType === 3) { out += n.nodeValue; return }
+      if (n.nodeType !== 1) return
+      var tag = n.tagName.toLowerCase(), inner = tbCellMd(n)
+      if (tag === 'code') out += '`' + n.textContent + '`'
+      else if (tag === 'strong' || tag === 'b') out += '**' + inner + '**'
+      else if (tag === 'em' || tag === 'i') out += '*' + inner + '*'
+      else if (tag === 'del' || tag === 's') out += '~~' + inner + '~~'
+      else if (tag === 'a') out += '[' + inner + '](' + (n.getAttribute('href') || '') + ')'
+      else if (tag === 'br') out += '<br>'
+      else out += inner
+    })
+    return out.replace(/\s+/g, ' ').trim()
+  }
+  function tbFromDom(table) {
+    var head = [], align = [], rows = []
+    var ths = table.querySelectorAll('thead th')
+    ths.forEach(function (th) { head.push(tbCellMd(th)); align.push(th.style.textAlign || '') })
+    table.querySelectorAll('tbody tr').forEach(function (tr) {
+      var r = []
+      tr.querySelectorAll('td').forEach(function (td) { r.push(tbCellMd(td)) })
+      rows.push(r)
+    })
+    if (!head.length && rows.length) head = rows.shift()
+    var cols = head.length
+    rows = rows.map(function (r) { while (r.length < cols) r.push(''); return r.slice(0, cols) })
+    return cols ? { head: head, rows: rows, align: align } : null
+  }
+  function tbScanChat() {
+    var wraps = document.querySelectorAll('.session-chat .markdown-table-scroll:not([data-adk-tb]), .adk-pv-md .markdown-table-scroll:not([data-adk-tb])')
+    for (var i = 0; i < wraps.length && i < 200; i++) {
+      var w = wraps[i]
+      w.setAttribute('data-adk-tb', '1')
+      var bar = el('div', 'adk-tb-bar')
+      var md = el('button', 'adk-tb-btn', '複製 Markdown')
+      var xl = el('button', 'adk-tb-btn', '複製到 Excel')
+      md.type = xl.type = 'button'
+      md.title = '標準 Markdown 表格，中英文欄位自動對齊'
+      xl.title = '用 Tab 分欄，貼進 Excel／Google 試算表會自動分成欄位'
+      ;(function (wrap) {
+        md.addEventListener('click', function (e) { e.stopPropagation(); var t = tbFromDom(wrap.querySelector('table')); if (t) tbCopy(tbMarkdown(t), '已複製 Markdown 表格（' + t.head.length + ' 欄 × ' + t.rows.length + ' 列）') })
+        xl.addEventListener('click', function (e) { e.stopPropagation(); var t = tbFromDom(wrap.querySelector('table')); if (t) tbCopy(tbTsv(t), '已複製，可以直接貼進 Excel') })
+      })(w)
+      bar.appendChild(md)
+      bar.appendChild(xl)
+      w.parentNode.insertBefore(bar, w)
+    }
+  }
+  // terminals: selecting a box table (xterm selection, or tmux copy mode via OSC 52) offers the conversion
+  var tb = { el: null, text: '', x: 0, y: 0, timer: null }
+  document.addEventListener('mouseup', function (e) { tb.x = e.clientX; tb.y = e.clientY }, true)
+  function tbOffer(text) {
+    var t = tbParse(text)
+    if (!t) { tbHide(); return }
+    tb.text = text
+    if (!tb.el) {
+      tb.el = el('div', 'adk-tb-float')
+      var md = el('button', 'adk-tb-btn', '複製成 Markdown 表格')
+      var xl = el('button', 'adk-tb-btn', '複製到 Excel')
+      md.type = xl.type = 'button'
+      md.addEventListener('mousedown', function (e) { e.preventDefault(); e.stopPropagation() })
+      xl.addEventListener('mousedown', function (e) { e.preventDefault(); e.stopPropagation() })
+      md.addEventListener('click', function () { var x = tbParse(tb.text); if (x) tbCopy(tbMarkdown(x), '已轉成 Markdown 表格（' + x.head.length + ' 欄 × ' + x.rows.length + ' 列），可以貼上了'); tbHide() })
+      xl.addEventListener('click', function () { var x = tbParse(tb.text); if (x) tbCopy(tbTsv(x), '已複製，可以直接貼進 Excel'); tbHide() })
+      tb.el.appendChild(el('span', 'adk-tb-label', '偵測到表格'))
+      tb.el.appendChild(md)
+      tb.el.appendChild(xl)
+    }
+    if (!tb.el.parentNode) document.body.appendChild(tb.el)
+    var x = Math.min(window.innerWidth - 360, Math.max(8, (tb.x || window.innerWidth / 2) - 120))
+    var y = Math.min(window.innerHeight - 50, Math.max(8, (tb.y || window.innerHeight / 2) + 14))
+    tb.el.style.left = x + 'px'
+    tb.el.style.top = y + 'px'
+    clearTimeout(tb.timer)
+    tb.timer = setTimeout(tbHide, 12000)
+  }
+  function tbHide() { clearTimeout(tb.timer); if (tb.el && tb.el.parentNode) tb.el.remove() }
+  document.addEventListener('mousedown', function (e) { if (tb.el && !tb.el.contains(e.target)) setTimeout(tbHide, 0) }, true)
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') tbHide() }, true)
+  function tbHookTerm(term) {
+    if (!term || term.__adkTb) return
+    term.__adkTb = true
+    var t = null
+    term.onSelectionChange(function () {
+      clearTimeout(t)
+      t = setTimeout(function () { var s = term.getSelection(); if (s && s.indexOf('\n') > 0) tbOffer(s) }, 150)
+    })
+    // registered after agent-deck's own OSC 52 handler (it is added later in the same setup), so ours runs first
+    setTimeout(function () { tbOsc(term) }, 0)
+  }
+  function tbOsc(term) {
+    try {
+      term.parser.registerOscHandler(52, function (data) {     // tmux copy mode -> clipboard; let the others run too
+        try {
+          var b64 = String(data).split(';').pop()
+          if (b64 && b64 !== '?') {
+            var bytes = Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0) })
+            var text = new TextDecoder().decode(bytes)
+            if (text.indexOf('\n') > 0) setTimeout(function () { tbOffer(text) }, 50)
+          }
+        } catch (e) { /* not base64 */ }
+        return false
+      })
+    } catch (e) { /* older xterm */ }
+  }
+  // Alt+M: convert whatever table text is in the clipboard (copied from anywhere)
+  window.addEventListener('keydown', function (e) {
+    if (!(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyM') || sw.open) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!navigator.clipboard || !navigator.clipboard.readText) { toast('這個視窗不能讀取剪貼簿'); return }
+    navigator.clipboard.readText().then(function (text) {
+      var t = tbParse(text)
+      if (!t) { toast('剪貼簿裡沒有表格（先在終端機選取框線表格再按 Alt+M）'); return }
+      tbCopy(tbMarkdown(t), '剪貼簿已轉成 Markdown 表格（' + t.head.length + ' 欄 × ' + t.rows.length + ' 列）')
+    }, function () { toast('沒有讀取剪貼簿的權限') })
+  }, true)
+
+  // for troubleshooting from DevTools (F12): __adkDebug()
+  try { Object.defineProperty(window, '__adkDebug', { value: function () { return { pv: pv, rterm: rterm, version: VERSION } } }) } catch (e) { /* ignore */ }
+
+  // keep the panel attached (agent-deck re-renders its shell) and follow session switches
+  var pvLastCtx = ''
+  function pvScan() {
+    pvMarkChat()
+    if (!pv.open) return
+    var app = document.querySelector('.app')
+    if (app && pv.el && pv.el.parentNode !== app) app.appendChild(pv.el)
+    var ctx = pvCtx()
+    var key = ctx ? ctx.key : ''
+    if (key !== pvLastCtx) {
+      pvLastCtx = key
+      if (pv.view && pv.view.kind === 'list' && ctx && pv.view.ctx.key !== key) pvShowList(false)
+    }
+  }
+
+  // ------------------------------------------------------------------ open-session channel
+  var cid = Math.random().toString(36).slice(2) + Date.now().toString(36)
+  var since = -1
+  var timer = null
+  var POLL_MS = 1500
+
+  function openSession(id) {
+    var target = '/s/' + encodeURIComponent(id)
+    if (location.pathname !== target) {
+      history.pushState(null, '', target)
+      window.dispatchEvent(new PopStateEvent('popstate', { state: null }))
+    }
+    root.classList.remove('adk-flash')
+    void root.offsetWidth
+    root.classList.add('adk-flash')
+    setTimeout(function () { root.classList.remove('adk-flash') }, 1200)
+  }
+
+  // The Windows side was updated (new files, new proxy) while this page kept the old script:
+  // reload once so the new version takes over. Guarded so it can never loop.
+  function maybeReloadForUpdate() {
+    if (serverVersion === VERSION || VERSION === 'dev') return
+    var key = 'adk.reloadedFor'
+    var done = ''
+    try { done = sessionStorage.getItem(key) || '' } catch (e) { /* ignore */ }
+    if (done === serverVersion) return
+    try { sessionStorage.setItem(key, serverVersion) } catch (e) { return }
+    setTimeout(function () { location.reload() }, 300)
+  }
+
+  function poll() {
+    clearTimeout(timer)
+    fetch('/__adk/poll?cid=' + cid + '&since=' + since, { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (data) {
+        if (!data) return
+        var cmds = data.cmds || []
+        for (var i = 0; i < cmds.length; i++) {
+          if (cmds[i].type === 'open' && cmds[i].id) openSession(cmds[i].id)
+          if (cmds[i].type === 'reload') { location.reload(); return }
+        }
+        since = data.seq
+        if (data.version && data.version !== serverVersion) {
+          serverVersion = data.version
+          versionBadge()
+          maybeReloadForUpdate()
+        }
+      })
+      .catch(function () { /* proxy restarting; try again later */ })
+      .then(function () { timer = setTimeout(poll, POLL_MS) })
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') poll()
+  })
+  window.addEventListener('focus', poll)
+  window.addEventListener('pagehide', function () {
+    try { navigator.sendBeacon('/__adk/bye?cid=' + cid) } catch (e) { /* ignore */ }
+  })
+  poll()
+  usLoad(false)
+})()

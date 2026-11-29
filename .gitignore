@@ -1,0 +1,16 @@
+# 執行期產生的檔案（含 token、記錄檔、個人設定）
+*.log
+web-token*
+config.json
+BrowserProfile/
+
+# 其他
+*.bak
+.env
+.env.*
+Thumbs.db
+desktop.ini
+.vscode/
+.claude/
+__pycache__/
+*.pyc
