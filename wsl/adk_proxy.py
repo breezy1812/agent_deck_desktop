@@ -26,8 +26,10 @@
                                           mentioned (loc = _local or a remote name), on this
                                           machine or over SSH; folders come with their entries.
                                           Needs the login cookie. Answers with raw URLs:
-    GET  /__adk/recall?loc=..&q=..        conversation search on one machine: `agent-deck recall search`
-                                          plus, for CJK words, a literal search of the transcript files
+    GET  /__adk/recall?locs=a,b&q=..      conversation search, one NDJSON line per machine as it finishes:
+                                          `agent-deck recall search` plus, for CJK words, a literal search
+                                          of the transcript files
+    GET  /sw.js                           agent-deck's service worker, told to leave /__adk/* alone
     GET  /__adk/usage[?refresh=1]         Claude / Codex quota windows of this machine and every remote
     GET  /__adk/fs/raw/<key>/<loc>/<abs path>[?dl=1]
                                           the file's bytes (Range supported). <key> is an HMAC of
@@ -258,6 +260,47 @@ async def handle_page(req, client_w):
     await client_w.drain()
 
 
+# agent-deck's service worker answers every other GET from its cache first ("shell assets"); the desktop
+# extras' live data (/__adk/poll, files, searches, quota) must always reach this proxy.
+SW_PREFIX = ("/* Agent Deck Desktop %s: /__adk/* is live data, never from the cache */\n"
+             "self.addEventListener('fetch', function (e) { try { if (new URL(e.request.url).pathname.indexOf('/__adk/') === 0)"
+             " e.stopImmediatePropagation() } catch (_) {} });\n")
+
+
+async def handle_sw(req, client_w):
+    req.version = "HTTP/1.0"
+    req.rebuild_first()
+    req.remove("Accept-Encoding", "Connection", "Keep-Alive", "Upgrade", "If-None-Match", "If-Modified-Since")
+    try:
+        up_r, up_w = await asyncio.open_connection(*State.upstream, limit=HEAD_LIMIT)
+    except OSError:
+        await respond(client_w, 502, {"error": "agent-deck web is not reachable"})
+        return
+    try:
+        up_w.write(req.encode())
+        await up_w.drain()
+        data = await asyncio.wait_for(up_r.read(), 60)
+    finally:
+        await close(up_w)
+    sep = data.find(b"\r\n\r\n")
+    if sep < 0:
+        client_w.write(data)
+        await client_w.drain()
+        return
+    head = Head(data[:sep])
+    body = data[sep + 4:]
+    status = head.first.split(" ", 2)
+    if len(status) >= 2 and status[1] == "200" and not head.get("content-encoding"):
+        body = (SW_PREFIX % VERSION.replace("*/", "")).encode("utf-8") + body
+        head.set("Cache-Control", "no-cache")
+    head.first = "HTTP/1.1 " + (status[1] if len(status) > 1 else "200") + (" " + status[2] if len(status) > 2 else "")
+    head.remove("Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "ETag", "Last-Modified")
+    head.set("Content-Length", str(len(body)))
+    head.set("Connection", "close")
+    client_w.write(head.encode() + body)
+    await client_w.drain()
+
+
 # ---------------------------------------------------------------- /__adk/*
 def active_clients(now):
     for cid, seen in list(State.clients.items()):
@@ -351,7 +394,13 @@ FS_MAX_ENTRIES = 2000
 FS_SLOTS = {}                                   # loc -> Semaphore (sshd allows ~10 channels per connection)
 FS_REMOTES = {"at": 0.0, "map": {}, "lock": None}
 FS_DENY_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".password-store", ".agent-deck"}
-FS_DENY_FILE = re.compile(r"^(id_(rsa|dsa|ecdsa|ed25519)(_sk)?|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.npmrc|web-token)$")
+FS_DENY_FILE = re.compile(r"^(id_(rsa|dsa|ecdsa|ed25519)(_sk)?|\.netrc|\.git-credentials|\.pgpass|\.pypirc|\.npmrc|web-token|"
+                          r"\.credentials\.json|credentials\.json|\.env|\.env\.(?!(example|sample|template|dist)$).+|"
+                          r".+\.(pem|key|p12|pfx|jks|keystore|kdbx))$", re.I)
+# folder sequences that hold sign-in tokens: ~/.codex/auth.json, ~/.config/gh/hosts.yml, gcloud, huggingface …
+FS_DENY_SEQ = ("/.codex/auth.json", "/.config/gh/", "/.config/gcloud/", "/.config/agent-deck/", "/.cache/huggingface/token",
+               "/.huggingface/token", "/.config/op/", "/.local/share/keyrings/", "/.mozilla/", "/.config/google-chrome/",
+               "/.config/chromium/", "/.config/microsoft-edge/")
 FS_SANDBOX = "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads"
 FS_TYPES = {
     "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
@@ -417,17 +466,30 @@ if [ "$op" = read ]; then
 fi
 # conversation search, exact text (CJK words that the recall index cannot split): transcript files
 if [ "$op" = grep ]; then
-  q=$1; set --
+  # $1 = the term to look for (snippet around it); $2.. = more terms every file must also contain (AND).
+  # LC_ALL=C: byte matching is ~10x faster than UTF-8 and finds the same literal text.
+  q=$1; shift
   cx="${CODEX_HOME:-$HOME/.codex}"
-  for d in "$HOME/.claude/projects" "$cx/sessions" "$cx/archived_sessions"; do [ -d "$d" ] && set -- "$@" "$d"; done
-  [ $# -gt 0 ] || exit 0
+  dirs=
+  for d in "$HOME/.claude/projects" "$cx/sessions" "$cx/archived_sessions"; do [ -d "$d" ] && dirs="$dirs$d
+"; done
+  [ -n "$dirs" ] || exit 0
   qre=$(printf '%s' "$q" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
   GT=; command -v timeout >/dev/null 2>&1 && GT="timeout 20"
-  $GT grep -rlF --include='*.jsonl' -- "$q" "$@" 2>/dev/null | head -n 300 | while IFS= read -r f; do
-    st=$(sizetime "$f")
-    sn=$(grep -m1 -oE ".{0,240}$qre.{0,240}" -- "$f" 2>/dev/null | head -n 1 | tr '\t\r\n' '   ' | head -c 1600)
-    printf 'G %s\t%s\t%s\n' "${st#* }" "$f" "$sn"
-  done
+  t0=$(date +%s)
+  printf '%s' "$dirs" | while IFS= read -r d; do LC_ALL=C $GT grep -rlF --include='*.jsonl' -- "$q" "$d" 2>/dev/null; done |
+  head -n 301 | {
+    n=0
+    while IFS= read -r f; do
+      n=$((n + 1))
+      if [ "$n" -gt 300 ] || [ $(( $(date +%s) - t0 )) -gt 25 ]; then echo "P partial"; break; fi
+      for t in "$@"; do LC_ALL=C grep -qF -- "$t" "$f" 2>/dev/null || continue 2; done
+      st=$(sizetime "$f")
+      sn=$(LC_ALL=C grep -m1 -oE ".{0,240}$qre.{0,240}" -- "$f" 2>/dev/null | head -n 1 | tr '\t\r\n' '   ' | head -c 1600)
+      printf 'G %s\t%s\t%s\n' "${st#* }" "$f" "$sn"
+    done
+    [ $(( $(date +%s) - t0 )) -ge 20 ] && echo "P partial"
+  }
   exit 0
 fi
 # quota: `agent-deck usage --json` (Claude via its statusLine feed) + Codex's own rate limits from its session logs
@@ -467,6 +529,9 @@ def fs_denied(loc, path):
         return True
     parts = [x for x in p.split("/") if x]
     if any(x in FS_DENY_DIRS for x in parts) or (parts and FS_DENY_FILE.match(parts[-1])):
+        return True
+    pp = p + "/"
+    if any(seq in pp for seq in FS_DENY_SEQ):
         return True
     if loc == FS_LOCAL:            # our own folder holds the web token
         own = os.path.dirname(os.path.realpath(State.static_dir))
@@ -510,7 +575,10 @@ def fs_ctype(path):
 
 
 def cross_site(req):
-    return (req.get("sec-fetch-site") or "").lower() == "cross-site"
+    """True unless the request came from this window's own pages (or the address bar). Another local page
+    (a dev server on 127.0.0.1:<other port> counts as same-site) must not reach the files and searches."""
+    site = (req.get("sec-fetch-site") or "").lower()
+    return bool(site) and site not in ("same-origin", "none")
 
 
 def ssh_control_path(cfg):
@@ -716,7 +784,45 @@ def parse_range(value):
     return str(int(a)), int(b) - int(a) + 1
 
 
-async def fs_raw(req, writer):
+async def slot_or_gone(slot, reader):
+    """Take a slot, unless the client disconnects first (scrubbing a video or flipping images fast
+    abandons requests; they must not queue up SSH runs). True = got it (caller releases)."""
+    acq = asyncio.ensure_future(slot.acquire())
+    gone = asyncio.ensure_future(reader.read(1))
+    try:
+        await asyncio.wait({acq, gone}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if not gone.done():
+            gone.cancel()
+    if acq.done() and not acq.cancelled():
+        if gone.done() and not gone.cancelled() and not gone.result():
+            slot.release()
+            return False
+        return True
+    acq.cancel()
+    try:
+        await acq
+        slot.release()                               # acquired while being cancelled
+    except asyncio.CancelledError:
+        pass
+    return False
+
+
+# Previewed HTML runs sandboxed in an iframe and would swallow the window's shortcuts: pass them up.
+FS_KEY_FORWARD = (b'<script>(function(){if(window.parent===window)return;function f(e){var k=e.key;'
+                  b'if(k==="Escape"||k==="F1"||k==="Alt"||e.altKey||((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.code==="KeyF")){'
+                  b'try{parent.postMessage({adkKey:{type:e.type,key:k,code:e.code,altKey:e.altKey,ctrlKey:e.ctrlKey,'
+                  b'shiftKey:e.shiftKey,metaKey:e.metaKey}},"*")}catch(_){}}}'
+                  b'document.addEventListener("keydown",f,true);document.addEventListener("keyup",f,true)})()</script>')
+
+
+def inject_key_forward(body):
+    m = re.search(rb"<head[^>]*>", body[:8192], re.I) or re.search(rb"<!doctype[^>]*>", body[:8192], re.I)
+    at = m.end() if m else 0
+    return body[:at] + FS_KEY_FORWARD + body[at:]
+
+
+async def fs_raw(req, reader, writer):
     parts = req.path.split("/", 6)                   # '', '__adk', 'fs', 'raw', key, loc, rest
     if len(parts) < 7 or req.method not in ("GET", "HEAD"):
         await respond(writer, 404, {"error": "not found"})
@@ -726,8 +832,8 @@ async def fs_raw(req, writer):
     if (loc != FS_LOCAL and not REMOTE_RE.match(loc)) or fs_bad_text(path):
         await respond(writer, 400, {"error": "bad path"})
         return
-    if key == "_":
-        ok = has_login_cookie(req) and not cross_site(req)
+    if key == "_":                                  # cookie form: only for files right under /
+        ok = has_login_cookie(req) and not cross_site(req) and posixpath.dirname(path) == "/"
     else:
         ok = fs_key_ok(loc, path, key)
     if not ok:
@@ -741,7 +847,10 @@ async def fs_raw(req, writer):
     off, length = want if want else ("0", -1)
     if head_only:
         off, length = "0", 0
-    async with fs_slot(loc):
+    slot = fs_slot(loc)
+    if not await slot_or_gone(slot, reader):
+        return
+    try:
         try:
             proc = await fs_start(loc, ["read", path, off, str(length)])
         except FsError as e:
@@ -782,9 +891,23 @@ async def fs_raw(req, writer):
                 headers.append(("Content-Range", "bytes %d-%d/%d" % (start, start + count - 1, size)))
             if ctype.startswith(("text/html", "image/svg")):
                 headers.append(("Content-Security-Policy", FS_SANDBOX))
+            body = None
+            if ctype.startswith("text/html") and status == 200 and not head_only and disp == "inline" and count <= (8 << 20):
+                body = b""
+                while len(body) < count:
+                    chunk = await proc.stdout.read(min(262144, count - len(body)))
+                    if not chunk:
+                        break
+                    body += chunk
+                body = inject_key_forward(body)
+                headers = [h for h in headers if h[0] != "Content-Length"] + [("Content-Length", str(len(body)))]
             writer.write(("HTTP/1.1 %d %s\r\n%s\r\n" % (status, "Partial Content" if status == 206 else "OK",
                           "".join("%s: %s\r\n" % h for h in headers))).encode("latin-1"))
             await writer.drain()
+            if body is not None:
+                writer.write(body)
+                await writer.drain()
+                return
             sent = 0
             while not head_only and sent < count:
                 chunk = await proc.stdout.read(min(262144, count - sent))
@@ -795,11 +918,13 @@ async def fs_raw(req, writer):
                 await writer.drain()
         finally:
             await fs_finish(proc)
+    finally:
+        slot.release()
 
 
-async def handle_fs(req, writer):
+async def handle_fs(req, reader, writer):
     if req.path.startswith("/__adk/fs/raw/"):
-        await fs_raw(req, writer)
+        await fs_raw(req, reader, writer)
         return
     if req.path != "/__adk/fs/stat" or req.method != "GET":
         await respond(writer, 404, {"error": "not found"})
@@ -850,12 +975,14 @@ async def run_cli(argv, timeout):
             return buf
         out = await asyncio.wait_for(read_all(), timeout)
         await asyncio.wait_for(proc.wait(), 5)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as e:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
         err.close()
+        if isinstance(e, asyncio.CancelledError):
+            raise
         return 124, out, "timeout"
     try:
         err.seek(0)
@@ -926,11 +1053,25 @@ async def recall_fts(loc, q, limit):
     return [slim_hit(h) for h in (res.get("hits") or []) if isinstance(h, dict)], ""
 
 
+def search_terms(q):
+    """Words of a query for the literal search: quotes and trailing * dropped, AND / OR / NOT ignored."""
+    out = []
+    for quoted, word in re.findall(r'"([^"]+)"|(\S+)', q):
+        t = (quoted or word).strip().strip('"').rstrip("*")
+        if t and t.upper() not in ("AND", "OR", "NOT") and t not in out:
+            out.append(t)
+    return out[:6]
+
+
 async def recall_exact(loc, q):
-    """Literal search in the transcript files, mapped to sessions through `recall sessions`."""
+    """Literal search in the transcript files, mapped to sessions through `recall sessions`.
+    Returns (hits, error, partial)."""
+    terms = search_terms(q) or [q]
+    terms.sort(key=lambda t: -len(t.encode("utf-8")))       # the longest word first: fewest files to check
+    first = terms[0]
     async def files():
         async with fs_slot(loc):
-            proc = await fs_start(loc, ["grep", q])
+            proc = await fs_start(loc, ["grep"] + terms)
             try:
                 buf = b""
                 async def read_all():
@@ -954,7 +1095,7 @@ async def recall_exact(loc, q):
         raw, (rc, sout, serr) = await asyncio.gather(
             files(), run_cli(ad_cmd(loc, "recall", "sessions", "--json", "--limit", "5000", "--subagents"), 45))
     except FsError as e:
-        return [], e.detail or e.code
+        return [], e.detail or e.code, False
     rows = {}
     d = json_from(sout)
     if isinstance(d, dict):
@@ -963,7 +1104,11 @@ async def recall_exact(loc, q):
             if isinstance(r, dict) and r.get("path"):
                 rows[posixpath.normpath(str(r["path"]))] = r
     hits = []
+    partial = False
     for line in raw.decode("utf-8", "replace").split("\n"):
+        if line.startswith("P "):
+            partial = True
+            continue
         if not line.startswith("G "):
             continue
         parts = line[2:].split("\t", 2)
@@ -972,34 +1117,28 @@ async def recall_exact(loc, q):
         mtime, path = int_arg(parts[0].split(".")[0], 0, 0, 1 << 40), posixpath.normpath(parts[1])
         r = rows.get(path) or {}
         h = slim_hit(r, True)
-        h["snippet"] = json_text_around(parts[2] if len(parts) > 2 else "", q)
+        h["snippet"] = json_text_around(parts[2] if len(parts) > 2 else "", first)
         h["ended_at"] = h["ended_at"] or mtime
         h["path"] = path
         if not h["title"]:
             h["title"] = posixpath.basename(path)
         hits.append(h)
     hits.sort(key=lambda h: -(h["ended_at"] or 0))
-    return hits[:40], ""
+    return hits[:40], "", partial
 
 
-async def handle_recall(req, writer):
-    if cross_site(req) or not has_login_cookie(req):
-        await respond(writer, 401, {"ok": False, "error": "not signed in"})
-        return
-    q = lambda k: (req.query.get(k) or [""])[0]
-    loc, text = q("loc") or FS_LOCAL, q("q").strip().lstrip("-").strip()
-    limit = int_arg(q("limit"), 20, 1, 60)
-    if (loc != FS_LOCAL and not REMOTE_RE.match(loc)) or not text or fs_bad_text(text, 300):
-        await respond(writer, 400, {"ok": False, "error": "bad-request"})
-        return
+async def search_loc(loc, text, limit, force_exact):
     t0 = time.monotonic()
     jobs = [recall_fts(loc, text, limit)]
-    exact = bool(CJK_RE.search(text)) or (q("exact") == "1")
+    exact = bool(CJK_RE.search(text)) or force_exact
     if exact:
         jobs.append(recall_exact(loc, text))
     results = await asyncio.gather(*jobs)
-    hits, errors, seen = [], [], set()
-    for found, err in results:
+    hits, errors, seen, partial = [], [], set(), False
+    for r in results:
+        found, err = r[0], r[1]
+        if len(r) > 2 and r[2]:
+            partial = True
         if err:
             errors.append(err)
         for h in found:
@@ -1008,10 +1147,47 @@ async def handle_recall(req, writer):
                 continue
             seen.add(key)
             hits.append(h)
-    ok = bool(hits) or not errors
-    await respond(writer, 200, {"ok": ok, "loc": loc, "hits": hits, "exact": exact,
-                                "error": "；".join(dict.fromkeys(errors))[:400] if errors else "",
-                                "elapsed_ms": int((time.monotonic() - t0) * 1000)})
+    return {"ok": bool(hits) or not errors, "loc": loc, "hits": hits, "exact": exact, "partial": partial,
+            "error": "；".join(dict.fromkeys(errors))[:400] if errors else "",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+
+
+async def handle_recall(req, reader, writer):
+    """GET /__adk/recall?q=..&locs=_local,liz_server,..  ->  one JSON line per machine as each finishes.
+    One connection for all machines (the window only gets 6 per host), and closing it stops the work."""
+    if cross_site(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    q = lambda k: (req.query.get(k) or [""])[0]
+    text = q("q").strip().lstrip("-").strip()
+    limit = int_arg(q("limit"), 20, 1, 60)
+    locs = [x for x in dict.fromkeys((q("locs") or q("loc") or FS_LOCAL).split(",")) if x][:16]
+    if not text or fs_bad_text(text, 300) or any(x != FS_LOCAL and not REMOTE_RE.match(x) for x in locs):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nCache-Control: no-store\r\n"
+                 b"X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    await writer.drain()
+    tasks = {asyncio.ensure_future(search_loc(x, text, limit, q("exact") == "1")): x for x in locs}
+    gone = asyncio.ensure_future(reader.read(1))
+    pending = set(tasks)
+    try:
+        while pending:
+            done, _ = await asyncio.wait(pending | {gone}, return_when=asyncio.FIRST_COMPLETED)
+            if gone in done:
+                return
+            pending -= done
+            for t in done:
+                try:
+                    res = t.result()
+                except Exception as e:  # noqa: BLE001 - one machine failing must not end the others
+                    res = {"ok": False, "loc": tasks[t], "hits": [], "error": str(e)[:200]}
+                writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                await writer.drain()
+    finally:
+        for t in list(pending) + [gone]:
+            if not t.done():
+                t.cancel()
 
 
 def iso_epoch(s):
@@ -1274,6 +1450,10 @@ async def handle_term(req, reader, writer):
     if pid == 0:                             # child: the PTY is already our controlling terminal
         try:
             set_winsize(0, cols, rows)
+            # this process was started in the background by a script (SIGINT / SIGQUIT ignored) and Python
+            # ignores SIGPIPE: give the terminal's programs normal signals, so Ctrl+C works in them
+            for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE, signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP):
+                signal.signal(sig, signal.SIG_DFL)
             os.execvpe(argv[0], argv, env)
         except Exception as e:               # noqa: BLE001 - report and leave
             os.write(2, ("agent-deck remote attach failed: %s\r\n" % e).encode())
@@ -1285,6 +1465,24 @@ async def handle_term(req, reader, writer):
     os.set_blocking(fd, False)
     loop = asyncio.get_running_loop()
     out_q = asyncio.Queue()
+    # Flow control: when the browser can't keep up (the queue here is full, or the page says its terminal
+    # has too much left to draw), stop reading the PTY. ssh and the remote tmux then block / skip ahead
+    # like with a slow terminal, instead of output piling up here or in the page, and Ctrl+C stays quick.
+    flow = {"reading": True, "eof": False, "full": False, "client": False}
+    HIGH, LOW = 32, 8                        # chunks of up to 64 KB queued for the browser
+
+    def sync_reader():
+        if out_q.qsize() >= HIGH:
+            flow["full"] = True
+        elif out_q.qsize() <= LOW:
+            flow["full"] = False
+        want = not (flow["eof"] or flow["full"] or flow["client"])
+        if want != flow["reading"]:
+            flow["reading"] = want
+            if want:
+                loop.add_reader(fd, on_readable)
+            else:
+                loop.remove_reader(fd)
 
     def on_readable():
         try:
@@ -1294,8 +1492,9 @@ async def handle_term(req, reader, writer):
         except OSError:                      # EIO: the child closed the PTY (exited)
             data = b""
         if not data:
-            loop.remove_reader(fd)
+            flow["eof"] = True
         out_q.put_nowait(data)
+        sync_reader()
 
     loop.add_reader(fd, on_readable)
     writer.write(ws_frame(json.dumps({"type": "status", "event": "started"}).encode(), 0x1))
@@ -1307,6 +1506,7 @@ async def handle_term(req, reader, writer):
                 return
             writer.write(ws_frame(data, 0x2))
             await writer.drain()
+            sync_reader()
 
     async def pty_write(data):
         while data:
@@ -1333,6 +1533,9 @@ async def handle_term(req, reader, writer):
                     continue
                 if msg.get("type") == "resize":
                     set_winsize(fd, int_arg(msg.get("cols"), cols, 20, 500), int_arg(msg.get("rows"), rows, 5, 300))
+                elif msg.get("type") in ("pause", "resume"):     # the page's terminal is behind / caught up
+                    flow["client"] = msg.get("type") == "pause"
+                    sync_reader()
 
     out_task = asyncio.ensure_future(pty_to_ws())
     in_task = asyncio.ensure_future(ws_to_pty())
@@ -1379,13 +1582,15 @@ async def handle(reader, writer):
         if req.path == "/__adk/term":
             await handle_term(req, reader, writer)
         elif req.path.startswith("/__adk/fs/"):
-            await handle_fs(req, writer)
+            await handle_fs(req, reader, writer)
         elif req.path == "/__adk/recall" and req.method == "GET":
-            await handle_recall(req, writer)
+            await handle_recall(req, reader, writer)
         elif req.path == "/__adk/usage" and req.method == "GET":
             await handle_usage(req, writer)
         elif req.path.startswith("/__adk/"):
             await handle_internal(req, reader, writer)
+        elif req.method == "GET" and req.path == "/sw.js":
+            await handle_sw(req, writer)
         elif req.method == "GET" and not req.is_upgrade and is_page(req.path):
             await handle_page(req, writer)
         else:

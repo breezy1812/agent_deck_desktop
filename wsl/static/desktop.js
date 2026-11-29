@@ -7,6 +7,8 @@
 //  4. REMOTES in the sidebar with a terminal (SSH) and Chat for remote sessions.
 //  5. Keyboard session switcher (Alt+`), Alt+W, Alt+1/2/3.
 //  6. 成品 panel: preview files the agent produced (Ctrl+click in a terminal, Alt+O).
+//  7. 外觀 (Alt+,), conversation search (Ctrl+Shift+F), quota in the status bar, tables → Markdown / Excel.
+//  8. Discoverability: Desktop hints in the status bar, F1 cheat sheet, extra rows in agent-deck's Ctrl+K.
 // Everything degrades quietly: if agent-deck's markup changes, the page works as before.
 (function () {
   'use strict'
@@ -30,6 +32,20 @@
   function lsSet(key, value) {
     try { localStorage.setItem(key, value) } catch (e) { /* private mode etc. */ }
   }
+
+  // agent-deck's service worker kept copies of /__adk/* (live data) before 1.6.0; the proxy now tells it to
+  // leave them alone. Drop what an older version left in its cache.
+  try {
+    if (window.caches && caches.keys) {
+      caches.keys().then(function (keys) {
+        keys.forEach(function (k) {
+          caches.open(k).then(function (c) {
+            return c.keys().then(function (reqs) { reqs.forEach(function (r) { if (r.url.indexOf('/__adk/') >= 0) c.delete(r) }) })
+          }).catch(function () { /* ignore */ })
+        })
+      }).catch(function () { /* ignore */ })
+    }
+  } catch (e) { /* no Cache API */ }
 
   // ------------------------------------------------------------------ split view
   var SPLIT_KEY = 'adk.split'
@@ -96,6 +112,7 @@
       group.addEventListener('click', function (e) {
         var b = e.target && e.target.closest && e.target.closest('button')
         if (b && !b.classList.contains('adk-split-btn')) setSplit(false)
+        if (b && /chat/i.test(b.textContent || '') && !b.classList.contains('adk-split-btn')) focusChatSoon()
       }, true)
     }
     syncButtons()
@@ -230,7 +247,10 @@
     if (typeof scanRemotes === 'function') scanRemotes()
     if (typeof pvScan === 'function') pvScan()
     if (typeof tagTabs === 'function') { tagTabs(); tbScanChat(); if (us.chip && !us.chip.parentNode) usRender() }
+    chatKeys()
     versionBadge()
+    footHints()
+    palScan()
     watchLayout()
   }
   new MutationObserver(function () {
@@ -239,6 +259,40 @@
 
   applyRatio(lsGet(RATIO_KEY, '0.5'))
   root.classList.toggle('adk-split', splitOn())
+
+  // ------------------------------------------------------------------ Chat: keys scroll the conversation
+  // agent-deck turns j / k / ↑ / ↓ / Enter / n / r into sidebar shortcuts while nothing has focus, so reading
+  // the Chat with the keyboard jumped between sessions. The Chat takes focus (click, Alt+2, the Chat button)
+  // and keeps those keys: ↑ ↓ PageUp PageDown Space Home End scroll, j / k too.
+  function chatKeys() {
+    var cs = document.querySelectorAll('section.session-chat:not([data-adk-keys])')
+    for (var i = 0; i < cs.length; i++) {
+      var c = cs[i]
+      c.setAttribute('data-adk-keys', '1')
+      if (!c.hasAttribute('tabindex')) c.tabIndex = -1
+      c.addEventListener('keydown', function (e) {
+        if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Tab' || e.key === 'Escape' || /^F\d+$/.test(e.key)) return
+        var t = e.target
+        if (t !== e.currentTarget && t && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName)) return
+        e.stopPropagation()
+        if (e.key === 'j' || e.key === 'k') { e.preventDefault(); e.currentTarget.scrollBy({ top: (e.key === 'j' ? 1 : -1) * 60 }) }
+      })
+    }
+  }
+  function focusChat() {
+    var c = document.querySelector('.adk-remote-view') && remoteView
+      ? document.querySelector('.adk-remote-view .adk-rv-chat section.session-chat')
+      : document.querySelector('.term-wrap section.session-chat')
+    if (!c || c.offsetParent === null) return false
+    chatKeys()
+    c.focus({ preventScroll: true })
+    return true
+  }
+  function focusChatSoon() {
+    var n = 0
+    var go = function () { if (!focusChat() && ++n < 6) setTimeout(go, 150) }
+    setTimeout(go, 60)
+  }
 
   // ------------------------------------------------------------------ remote sessions (other servers)
   // agent-deck's web sidebar lists local sessions only; remotes appear just as Fleet cards.
@@ -514,6 +568,7 @@
     var view = document.querySelector('.adk-remote-view')
     if (view && remoteView) applyRemoteMode(view)
     if (mode !== 'chat') setTimeout(focusRemoteTerminal, 80)
+    else focusChatSoon()
   }
 
   function mountChat(body, name, id) {
@@ -600,7 +655,7 @@
     })
     Promise.all([import('/static/app/terminalPaste.js'), import('/static/app/terminalClipboard.js')]).then(function (m) {
       if (rterm.term !== term) return
-      frame.addEventListener('paste', m[0].createPasteHandler(term), true)
+      ;(term.element || frame).addEventListener('paste', m[0].createPasteHandler(term), true)
       m[1].registerOsc52Handler(term)
     }).catch(function () { /* older agent-deck: xterm's own paste still works */ })
   }
@@ -633,6 +688,10 @@
       rterm.rows = t.rows
       ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
     }
+    // flow control: a program printing very fast (yes, a big cat, a build log) must not pile up megabytes
+    // that xterm still has to draw (Ctrl+C would take minutes to show). Past ~512 KB not yet drawn, ask the
+    // proxy to stop reading; resume once it is drawn.
+    var pend = 0, held = false
     ws.onmessage = function (ev) {
       if (rterm.ws !== ws) return
       if (typeof ev.data === 'string') {
@@ -641,7 +700,13 @@
         if (msg.type === 'exit') endTerminal(ws, msg.code)
         return
       }
-      t.write(new Uint8Array(ev.data))
+      var bytes = new Uint8Array(ev.data)
+      pend += bytes.length
+      t.write(bytes, function () {
+        pend -= bytes.length
+        if (held && pend < 65536 && rterm.ws === ws && ws.readyState === 1) { held = false; ws.send(JSON.stringify({ type: 'resume' })) }
+      })
+      if (!held && pend > 524288 && ws.readyState === 1) { held = true; ws.send(JSON.stringify({ type: 'pause' })) }
     }
     ws.onclose = function (ev) { if (rterm.ws === ws) endTerminal(ws, null, ev) }
   }
@@ -713,12 +778,6 @@
     if (t.closest('.sidebar .sess') || t.closest('.sidebar .side-group-head') ||
         t.closest('.top-tab') || t.closest('.top-search') || t.closest('.mob-tabs')) closeRemote()
   }, true)
-  document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Escape' || !remoteView || document.querySelector('.overlay, .dialog, .adk-switcher')) return
-    var a = document.activeElement
-    if (a && a.closest && a.closest('.adk-rterm')) return     // Esc belongs to the agent in the terminal
-    closeRemote()
-  })
   var pushState = history.pushState
   history.pushState = function () {
     var out = pushState.apply(this, arguments)
@@ -831,11 +890,12 @@
     })
   }
 
-  function toast(text) {
+  function toast(text, ms) {
     var t = el('div', 'adk-toast', text)
     document.body.appendChild(t)
-    setTimeout(function () { t.classList.add('out') }, 1400)
-    setTimeout(function () { t.remove() }, 1800)
+    ms = ms || (text.length > 30 ? 3200 : 1400)
+    setTimeout(function () { t.classList.add('out') }, ms)
+    setTimeout(function () { t.remove() }, ms + 400)
   }
 
   function openSwitcher(dir) {
@@ -886,7 +946,7 @@
     box.appendChild(list)
     var foot = el('div', 'adk-sw-foot')
     foot.innerHTML = '<kbd>Alt</kbd>+<kbd>`</kbd> 下一個　<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> 上一個　放開 <kbd>Alt</kbd> 切換　<kbd>1</kbd>–<kbd>9</kbd> 直接選　<kbd>Esc</kbd> 取消<br>' +
-      '<kbd>Alt</kbd>+<kbd>W</kbd> 下一個等待回覆的 session　<kbd>Alt</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Terminal / Chat / 並排　<kbd>Alt</kbd>+<kbd>O</kbd> 成品面板　<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 搜尋對話'
+      '<kbd>Alt</kbd>+<kbd>W</kbd> 下一個等待回覆的 session　<kbd>Alt</kbd>+<kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd> Terminal / Chat / 並排　<kbd>Alt</kbd>+<kbd>O</kbd> 成品面板　<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> 搜尋對話　<kbd>F1</kbd> 全部快捷鍵'
     box.appendChild(foot)
     sw.el.replaceChildren(box)
     if (selRow) selRow.scrollIntoView({ block: 'nearest' })
@@ -959,6 +1019,7 @@
     else btn = nativeButtons(group).filter(function (b) { return (mode === 'chat') === /chat/i.test(b.textContent || '') })[0]
     if (btn) btn.click()
     if (mode !== 'chat') setTimeout(focusLocalTerminal, 120)
+    else focusChatSoon()
   }
 
   function plainAlt(e) { return e.altKey && !e.ctrlKey && !e.metaKey }
@@ -1320,7 +1381,7 @@
       head.appendChild(pvButton('↻', '重新載入（F5 只重新整理這裡：Ctrl+R）', pvReload))
       head.appendChild(pvButton('下載', '下載到 Windows 的「下載」資料夾', pvDownload, 'adk-pv-dl'))
       head.appendChild(pvButton('⧉', '在新視窗開啟', pvPopout, 'adk-pv-pop'))
-      head.appendChild(pvButton('✕', '關閉（Esc／Alt+O）', function () { pvClose(true) }))
+      head.appendChild(pvButton('✕', '關閉（Esc；面板內按 Alt+O）', function () { pvClose(true) }))
       a.appendChild(head)
       a.appendChild(el('div', 'adk-pv-title'))
       var sub = el('div', 'adk-pv-sub')
@@ -1404,6 +1465,18 @@
     if (refocus) setTimeout(focusCurrent, 80)
   }
   function pvFocused() { var a = document.activeElement; return !!(pv.el && a && pv.el.contains(a)) }
+  // A previewed HTML page (sandboxed iframe) swallows keys; the proxy adds a tiny script that passes Esc, F1,
+  // Alt+… and Ctrl+Shift+F up here. Replay them on the iframe so the panel and the shortcuts see them.
+  window.addEventListener('message', function (e) {
+    var k = e.data && e.data.adkKey
+    if (!k || typeof k !== 'object' || (k.type !== 'keydown' && k.type !== 'keyup')) return
+    var fr = pv.el && pv.el.querySelector('iframe.adk-pv-frame')
+    if (!fr || e.source !== fr.contentWindow) return
+    var key = String(k.key || ''), code = String(k.code || '')
+    if (!(key === 'Escape' || key === 'F1' || key === 'Alt' || k.altKey || ((k.ctrlKey || k.metaKey) && k.shiftKey && code === 'KeyF'))) return
+    fr.dispatchEvent(new KeyboardEvent(k.type, { key: key, code: code, altKey: !!k.altKey, ctrlKey: !!k.ctrlKey,
+      shiftKey: !!k.shiftKey, metaKey: !!k.metaKey, bubbles: true, cancelable: true }))
+  })
   function pvFocus() {
     if (!pv.el) return
     var input = pv.el.querySelector('.adk-pv-filter')
@@ -1676,7 +1749,7 @@
       foot.push((v.res.entries || []).length + ' 個項目' + (v.res.truncated ? '（只列前 2000 個）' : ''))
       foot.push(pvButton(grid ? '清單' : '縮圖', '切換縮圖／清單（G）', function () { lsSet(PV_GRID_KEY, grid ? '0' : '1'); pvRenderRows() }))
     } else {
-      foot.push(el('span', 'adk-pv-hint', 'Ctrl+點擊終端機裡的檔名也能開啟　·　Alt+O 開關面板'))
+      foot.push(el('span', 'adk-pv-hint', 'Ctrl+點擊終端機裡的檔名也能開啟　·　Alt+O：開啟面板／移到面板／關閉'))
     }
     pvFoot(foot)
   }
@@ -1787,6 +1860,10 @@
       if (kind === 'markdown' || kind === 'notebook' || kind === 'csv') {
         foot.push(pvButton(v.source ? '預覽' : '原始碼', '切換預覽／原始碼', function () { v.source = !v.source; renderFile(v) }))
       }
+      if (kind === 'csv' && !v.source) {
+        foot.push(pvButton('複製 Markdown', '整張表複製成 Markdown 表格（中英文欄位對齊）', function () { pvCsvCopy(v, 'md') }))
+        foot.push(pvButton('複製到 Excel', '用 Tab 分欄，貼進 Excel／Google 試算表會自動分欄', function () { pvCsvCopy(v, 'tsv') }))
+      }
     }
     foot.push(el('span', 'adk-pv-info', info.filter(Boolean).join('　·　')))
     pvFoot(foot)
@@ -1840,7 +1917,7 @@
       if (!v.source && kind === 'markdown') {
         vn = p.html`<div class="cc-md adk-pv-md">${m.md(text)}</div>`
       } else if (!v.source && kind === 'csv') {
-        vn = pvCsv(p, text, pvExt(res.name) === 'tsv' ? '\t' : ',')
+        vn = pvCsv(p, text, pvExt(res.name) === 'tsv' ? '\t' : ',', v)
       } else if (!v.source && kind === 'notebook') {
         vn = pvNotebook(p, m, text)
       }
@@ -1892,13 +1969,22 @@
     if ((cell || row.length) && rows.length < max) { row.push(cell); rows.push(row) }
     return rows
   }
-  function pvCsv(p, text, sep) {
+  function pvCsv(p, text, sep, v) {
     var rows = pvCsvRows(text, sep, 1001)
     if (!rows.length) return null
     var head = rows[0], rest = rows.slice(1, 1001)
+    if (v) v.table = { head: head, rows: rest, more: rows.length > 1000 }
     return p.html`<div class="adk-pv-table"><table><thead><tr>${head.map(function (h) { return p.html`<th>${h}</th>` })}</tr></thead>
       <tbody>${rest.map(function (r) { return p.html`<tr>${r.map(function (c) { return p.html`<td>${c}</td>` })}</tr>` })}</tbody></table>
       ${rows.length > 1000 ? p.html`<div class="adk-pv-note">只顯示前 1000 列</div>` : null}</div>`
+  }
+  function pvCsvCopy(v, how) {
+    var t = v.table
+    if (!t) { toast('表格還在讀取'); return }
+    var cols = t.head.length
+    var tt = { head: t.head, align: [], rows: t.rows.map(function (r) { r = r.slice(0, cols); while (r.length < cols) r.push(''); return r }) }
+    tbCopy(how === 'md' ? tbMarkdown(tt) : tbTsv(tt, true), (how === 'md' ? '已複製 Markdown 表格' : '已複製，可以直接貼進 Excel') +
+      '（' + cols + ' 欄 × ' + tt.rows.length + ' 列' + (t.more ? '，只含前 1000 列' : '') + '）')
   }
   function pvNotebook(p, m, text) {
     var nb
@@ -1976,7 +2062,7 @@
       else if (e.key === 'PageDown') { e.preventDefault(); pv.sel = Math.min((v.rows || []).length - 1, pv.sel + 10); pvMark() }
       else if (e.key === 'PageUp') { e.preventDefault(); pv.sel = Math.max(0, pv.sel - 10); pvMark() }
       else if (e.key === 'Enter') { e.preventDefault(); pvActivate() }
-      else if (e.key === 'Backspace' && inInput && !pv.filter) { e.preventDefault(); if (v.kind === 'dir') pvUp(); else pvBack() }
+      else if (e.key === 'Backspace' && (!inInput || !pv.filter)) { e.preventDefault(); if (v.kind === 'dir') pvUp(); else pvBack() }
       else if ((e.key === 'g' || e.key === 'G') && e.ctrlKey && v.kind === 'dir') { e.preventDefault(); lsSet(PV_GRID_KEY, lsGet(PV_GRID_KEY, '0') === '1' ? '0' : '1'); pvRenderRows() }
       return
     }
@@ -1995,6 +2081,8 @@
     e.stopPropagation()
     if (!pv.open) { pvShowList(true); return }
     if (pvFocused()) { pvClose(true); return }
+    var ctx = pvCtx()      // showing another session's files: switch to this one's
+    if (ctx && pv.view && pv.view.ctx && pv.view.ctx.key !== ctx.key && pv.view.ctx.key !== 'search') { pvShowList(true); return }
     pvFocus()
   }, true)
 
@@ -2197,11 +2285,15 @@
     body.appendChild(act)
     var old = ap.el.querySelector('.adk-ap-body')
     var scroll = old ? old.scrollTop : 0
+    var CTRLS = 'button, input, select'
+    var at = old && old.contains(document.activeElement) ? Array.prototype.indexOf.call(old.querySelectorAll(CTRLS), document.activeElement) : -1
     if (old) old.replaceWith(body); else ap.el.appendChild(body)
     body.scrollTop = scroll
+    if (at >= 0) (body.querySelectorAll(CTRLS)[at] || ap.el).focus({ preventScroll: true })   // Esc keeps working
   }
   function apOpen() {
     if (!AP) { toast('外觀設定需要新版的背景程式：系統匣 →「重新啟動」'); return }
+    closeOverlays('ap')
     if (!ap.el) {
       ap.el = el('div', 'adk-ap')
       ap.el.setAttribute('role', 'dialog')
@@ -2218,8 +2310,7 @@
       ap.el.appendChild(head)
       ap.el.addEventListener('keydown', function (e) {
         if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return
-        e.stopPropagation()                 // keep agent-deck's single-key shortcuts out of the panel
-        if (e.key === 'Escape') { e.preventDefault(); apClose(true) }
+        e.stopPropagation()                 // keep agent-deck's single-key shortcuts out of the panel (Esc: see escLayer)
       })
       document.body.appendChild(ap.el)
     }
@@ -2264,7 +2355,7 @@
   // ------------------------------------------------------------------ conversation search (Ctrl+Shift+F)
   // `agent-deck recall search` on this machine and on every remote (one request each, shown as they
   // arrive), plus a literal search of the transcript files for CJK words (the index splits on spaces).
-  var sr = { el: null, q: '', seq: 0, results: {}, items: [], sel: 0, timer: null, locs: [] }
+  var sr = { el: null, q: '', seq: 0, results: {}, items: [], sel: 0, timer: null, locs: [], ctl: null }
   function srLocs() {
     var out = [{ loc: '_local', label: '本機' }]
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
@@ -2281,7 +2372,7 @@
     return pvTime(t).slice(0, 10)
   }
   function srTerms(q) {
-    return q.split(/\s+/).map(function (w) { return w.replace(/^"|"$|\*$/g, '') })
+    return (q.match(/"[^"]+"|\S+/g) || []).map(function (w) { return w.replace(/^"|"$/g, '').replace(/\*$/, '') })
       .filter(function (w) { return w && !/^(AND|OR|NOT)$/.test(w) })
   }
   function srMark(text, terms) {
@@ -2308,6 +2399,7 @@
     return f && f.session ? { kind: 'remote', name: loc, id: deck, key: 'r:' + loc + '/' + deck } : null
   }
   function srOpen() {
+    closeOverlays('sr')
     if (!sr.el) {
       sr.el = el('div', 'adk-search')
       sr.el.addEventListener('mousedown', function (e) { if (e.target === sr.el) srClose(false) })
@@ -2319,10 +2411,12 @@
       input.type = 'search'
       input.spellcheck = false
       input.placeholder = '搜尋所有對話（本機＋遠端）：檔名、函式、錯誤訊息、中文關鍵字…'
-      input.addEventListener('input', function () {
+      var kick = function () {
         clearTimeout(sr.timer)
         sr.timer = setTimeout(function () { srSearch(input.value) }, 450)
-      })
+      }
+      input.addEventListener('input', function (e) { if (!e.isComposing) kick() })   // 注音／倉頡: wait for the word
+      input.addEventListener('compositionend', kick)
       head.appendChild(input)
       box.appendChild(head)
       box.appendChild(el('div', 'adk-sr-status'))
@@ -2338,41 +2432,84 @@
     var input2 = sr.el.querySelector('.adk-sr-input')
     input2.focus()
     input2.select()
-    srRender()
+    if (input2.value.trim().length >= 2 && input2.value.trim() !== sr.q) srSearch(input2.value)   // closed mid-search
+    else srRender()
+  }
+  function srOpenWith(q) {
+    srOpen()
+    sr.el.querySelector('.adk-sr-input').value = q
+    clearTimeout(sr.timer)
+    srSearch(q)
   }
   function srClose(refocus) {
     if (!sr.el || !sr.el.parentNode) return
+    if (sr.ctl) {            // stop the search on every machine (closing the request ends it in the proxy)
+      try { sr.ctl.abort() } catch (e) { /* ignore */ }
+      sr.ctl = null
+      sr.seq++
+      sr.q = ''
+    }
+    clearTimeout(sr.timer)
     sr.el.remove()
     if (refocus) setTimeout(focusCurrent, 60)
   }
   function srSearch(q) {
     q = String(q || '').trim()
+    if (sr.ctl) { try { sr.ctl.abort() } catch (e) { /* ignore */ } sr.ctl = null }
     sr.q = q
     var seq = ++sr.seq
     sr.results = {}
     sr.sel = 0
     sr.locs = srLocs()
     if (q.length < 2) { srRender(); return }
+    var want = []
     sr.locs.forEach(function (L) {
-      if (L.offline) { sr.results[L.loc] = { state: 'error', error: '離線' }; return }
-      sr.results[L.loc] = { state: 'busy' }
-      fetch('/__adk/recall?loc=' + encodeURIComponent(L.loc) + '&q=' + encodeURIComponent(q), { credentials: 'same-origin', cache: 'no-store' })
-        .then(function (r) {
-          if (r.status === 404) return { ok: false, error: '需要新版的背景程式（系統匣 →「重新啟動」）' }
-          return r.json()
-        })
-        .then(function (d) {
-          if (seq !== sr.seq) return
-          sr.results[L.loc] = { state: d.ok ? 'done' : 'error', hits: d.hits || [], error: d.error || '', ms: d.elapsed_ms, exact: d.exact }
-          srRender()
-        })
-        .catch(function (e) {
-          if (seq !== sr.seq) return
-          sr.results[L.loc] = { state: 'error', error: String(e && e.message || e) }
-          srRender()
-        })
+      if (L.offline) sr.results[L.loc] = { state: 'error', error: '離線' }
+      else { sr.results[L.loc] = { state: 'busy' }; want.push(L.loc) }
     })
     srRender()
+    if (!want.length) return
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null
+    sr.ctl = ctl
+    var fail = function (msg) {
+      if (seq !== sr.seq) return
+      Object.keys(sr.results).forEach(function (k) { if (sr.results[k].state === 'busy') sr.results[k] = { state: 'error', error: msg } })
+      srRender()
+    }
+    // one request for every machine; each machine's answer is one JSON line, shown as it arrives
+    fetch('/__adk/recall?q=' + encodeURIComponent(q) + '&locs=' + encodeURIComponent(want.join(',')),
+      { credentials: 'same-origin', cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+      .then(function (r) {
+        if (r.status === 401) throw new Error('登入已失效：請從系統匣重新開啟視窗')
+        if (r.status === 404) throw new Error('需要新版的背景程式（系統匣 →「重新啟動」）')
+        if (!r.ok || !r.body) throw new Error('HTTP ' + r.status)
+        var reader = r.body.getReader(), dec = new TextDecoder(), buf = ''
+        var line = function (text) {
+          if (!text.trim() || seq !== sr.seq) return
+          var d
+          try { d = JSON.parse(text) } catch (e) { return }
+          if (!d || !d.loc) return
+          sr.results[d.loc] = { state: d.ok ? 'done' : 'error', hits: d.hits || [], error: d.error || '', ms: d.elapsed_ms,
+            exact: d.exact, partial: d.partial }
+          srRender()
+        }
+        var pump = function () {
+          return reader.read().then(function (x) {
+            if (x.done) { line(buf); return }
+            buf += dec.decode(x.value, { stream: true })
+            var i
+            while ((i = buf.indexOf('\n')) >= 0) { line(buf.slice(0, i)); buf = buf.slice(i + 1) }
+            return pump()
+          })
+        }
+        return pump()
+      })
+      .then(function () { if (sr.ctl === ctl) sr.ctl = null; fail('沒有回應') })
+      .catch(function (e) {
+        if (sr.ctl === ctl) sr.ctl = null
+        if (e && e.name === 'AbortError') return
+        fail(String(e && e.message || e))
+      })
   }
   function srErrText(err) {
     if (/recall/i.test(err) && /(disabled|enabled = false|not enabled)/i.test(err)) return 'recall 未開啟'
@@ -2391,12 +2528,16 @@
       if (!r) return
       var chip = el('span', 'adk-sr-chip ' + r.state)
       var n = r.hits ? r.hits.length : 0
-      chip.textContent = L.label + (r.state === 'busy' ? ' …' : r.state === 'done' ? ' ' + n : ' ✕')
+      chip.textContent = L.label + (r.state === 'busy' ? ' …' : r.state === 'done' ? ' ' + n + (r.partial ? '+' : '') : ' ✕')
       chip.title = r.state === 'error' ? (r.error || '失敗') : r.state === 'done' ? n + ' 個結果' + (r.ms ? '，' + r.ms + ' ms' : '') + (r.exact ? '（含逐字比對）' : '') : '搜尋中…'
       if (r.state === 'error') chip.textContent += ' ' + srErrText(r.error || '')
+      if (r.partial) chip.title += '；結果可能不完整'
       status.appendChild(chip)
       ;(r.hits || []).forEach(function (h) { items.push({ loc: L.loc, label: L.label, h: h }) })
     })
+    if (Object.keys(sr.results).some(function (k) { return sr.results[k].partial })) {
+      status.appendChild(el('span', 'adk-sr-partial', '結果可能不完整：對話紀錄很多，逐字比對沒有全部看完（換個更長、更特別的詞會更準）'))
+    }
     items.sort(function (a, b) {
       if (a.h.card_hit !== b.h.card_hit) return a.h.card_hit ? -1 : 1
       return (b.h.ended_at || 0) - (a.h.ended_at || 0)
@@ -2450,6 +2591,7 @@
   function srKey(e) {
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return
     e.stopPropagation()
+    if (e.isComposing || e.keyCode === 229) return       // the IME's own Enter / arrows
     if (e.key === 'Escape') { e.preventDefault(); srClose(true) }
     else if (e.key === 'ArrowDown') { e.preventDefault(); sr.sel = Math.min(sr.items.length - 1, sr.sel + 1); srMarkSel() }
     else if (e.key === 'ArrowUp') { e.preventDefault(); sr.sel = Math.max(0, sr.sel - 1); srMarkSel() }
@@ -2515,8 +2657,9 @@
     if (!ids.length) {
       us.chip.appendChild(el('span', 'adk-us-none', us.data ? '用量 —' : '用量 …'))
     }
+    var notes = []
     ids.forEach(function (id, i) {
-      var p = b.best[id].p
+      var p = b.best[id].p, loc = b.best[id].loc
       if (i) us.chip.appendChild(el('span', 'adk-us-sep', '｜'))
       us.chip.appendChild(el('span', 'adk-us-name' + (p.stale ? ' stale' : ''), p.label || id))
       p.windows.slice(0, 2).forEach(function (w) {
@@ -2524,13 +2667,38 @@
         worst = Math.max(worst, pct)
         us.chip.appendChild(el('span', 'adk-us-win ' + usLevel(pct), (w.label || '') + ' ' + pct + '%'))
       })
+      if (loc !== '_local') us.chip.appendChild(el('span', 'adk-us-src', '@' + loc))
+      var diff = usDiff(id, b.best[id], b.now)
+      if (diff) { us.chip.appendChild(el('span', 'adk-us-warn', '⚠')); notes.push(diff) }
     })
     us.chip.title = ids.length ? '訂閱方案的用量（點一下看各機器的詳細資料與重置時間）' : '還沒有用量資料，點一下看怎麼開啟'
+    if (notes.length) us.chip.title += '\n⚠ ' + notes.join('\n⚠ ')
     us.chip.setAttribute('data-level', usLevel(worst))
     if (us.pop) usPopRender()
   }
+  // two machines with fresh numbers that disagree a lot: probably signed in to different accounts
+  function usDiff(id, best, now) {
+    var out = ''
+    ;(us.data ? us.data.machines : []).forEach(function (m) {
+      (m.providers || []).forEach(function (p) {
+        if (out || !p || p.id !== id || p === best.p || p.stale || best.p.stale) return
+        if (now - (p.updated_at || 0) > 1800 || now - (best.p.updated_at || 0) > 1800) return
+        var a = best.p.windows[0], w = null
+        ;(p.windows || []).forEach(function (x) { if (!w && a && x.kind === a.kind) w = x })
+        if (!a || !w) return
+        var pa = usPct(a, now), pb = usPct(w, now)
+        if (Math.abs(pa - pb) > 15) {
+          var name = function (l) { return l === '_local' ? '本機' : l }
+          out = (best.p.label || id) + '：' + name(best.loc) + ' ' + pa + '%、' + name(m.loc) + ' ' + pb + '%，可能登入了不同帳號（狀態列顯示 ' + name(best.loc) + ' 的）'
+        }
+      })
+    })
+    return out
+  }
+  function usClose() { if (us.pop) { us.pop.remove(); us.pop = null } }
   function usToggle() {
-    if (us.pop) { us.pop.remove(); us.pop = null; return }
+    if (us.pop) { usClose(); return }
+    closeOverlays('us')
     us.pop = el('div', 'adk-us-pop')
     us.pop.addEventListener('click', function (e) { e.stopPropagation() })
     document.body.appendChild(us.pop)
@@ -2552,6 +2720,7 @@
     pop.appendChild(head)
     var now = (us.data && us.data.now) || Date.now() / 1000
     var any = false
+    var shown = usBest().best
     ;(us.data ? us.data.machines : []).forEach(function (m) {
       var sec = el('div', 'adk-us-machine')
       sec.appendChild(el('div', 'adk-us-mname', m.loc === '_local' ? '本機（WSL）' : m.loc))
@@ -2560,8 +2729,11 @@
       }
       ;(m.providers || []).forEach(function (p) {
         any = true
-        var pr = el('div', 'adk-us-prov')
-        pr.appendChild(el('div', 'adk-us-pname', (p.label || p.id) + (p.plan ? '（' + p.plan + '）' : '') + '　' + srAgo(p.updated_at) + '更新' + (p.stale ? '（較舊）' : '')))
+        var isShown = shown[p.id] && shown[p.id].p === p
+        var pr = el('div', 'adk-us-prov' + (isShown ? ' shown' : ''))
+        var pn = el('div', 'adk-us-pname', (p.label || p.id) + (p.plan ? '（' + p.plan + '）' : '') + '　' + srAgo(p.updated_at) + '更新' + (p.stale ? '（較舊）' : ''))
+        if (isShown) pn.appendChild(el('span', 'adk-us-shown', '狀態列'))
+        pr.appendChild(pn)
         p.windows.forEach(function (w) {
           var pct = usPct(w, now)
           var line = el('div', 'adk-us-line')
@@ -2679,9 +2851,9 @@
     }).join(' | ') + ' |'
     return [line(all[0]), sep].concat(all.slice(1).map(line)).join('\n')
   }
-  function tbTsv(t) {
+  function tbTsv(t, raw) {
     return [t.head].concat(t.rows).map(function (r) {
-      return r.map(function (c) { c = String(c).replace(/[`*~]/g, ''); return /[\t\n"]/.test(c) ? '"' + c.replace(/"/g, '""') + '"' : c }).join('\t')
+      return r.map(function (c) { c = raw ? String(c) : String(c).replace(/[`*~]/g, ''); return /[\t\n"]/.test(c) ? '"' + c.replace(/"/g, '""') + '"' : c }).join('\t')
     }).join('\n')
   }
   function tbCopy(text, msg) {
@@ -2769,7 +2941,6 @@
   }
   function tbHide() { clearTimeout(tb.timer); if (tb.el && tb.el.parentNode) tb.el.remove() }
   document.addEventListener('mousedown', function (e) { if (tb.el && !tb.el.contains(e.target)) setTimeout(tbHide, 0) }, true)
-  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') tbHide() }, true)
   function tbHookTerm(term) {
     if (!term || term.__adkTb) return
     term.__adkTb = true
@@ -2796,18 +2967,341 @@
       })
     } catch (e) { /* older xterm */ }
   }
-  // Alt+M: convert whatever table text is in the clipboard (copied from anywhere)
+  // Alt+M: convert the table text in the clipboard (copied from anywhere). Nothing new there: copy the
+  // current conversation's newest table instead; pressing again within a few seconds goes to older ones.
+  var tbm = { last: '', at: 0, idx: 0, key: '' }
+  function tbMdTables(text) {        // Markdown tables inside an answer
+    var out = [], block = []
+    var flush = function () {
+      if (block.length >= 3 && block.some(function (l) { return /^\s*\|?\s*:?-{3,}/.test(l) })) { var t = tbParse(block.join('\n')); if (t) out.push(t) }
+      block = []
+    }
+    String(text || '').split('\n').forEach(function (l) { if (/^\s*\|.*\|\s*$/.test(l)) block.push(l); else flush() })
+    flush()
+    return out
+  }
+  function tbChatTables() {          // newest first
+    var ctx = pvCtx()
+    var scope = remoteView ? document.querySelector('.adk-remote-view .adk-rv-chat') : document.querySelector('.term-wrap')
+    var doms = scope ? scope.querySelectorAll('.session-chat .markdown-table-scroll table') : []
+    if (doms.length) {
+      var list = []
+      for (var i = doms.length - 1; i >= 0; i--) { var t = tbFromDom(doms[i]); if (t) list.push(t) }
+      return Promise.resolve({ list: list, key: (ctx ? ctx.key : '') + '|dom|' + doms.length })
+    }
+    if (!ctx) return Promise.resolve({ list: [], key: '' })
+    var url = (ctx.remote ? '/api/remotes/' + encodeURIComponent(ctx.remote) : '/api') + '/sessions/' + encodeURIComponent(ctx.id) + '/timeline?tail=40'
+    return fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) {
+        var list = [], turns = d && Array.isArray(d.turns) ? d.turns : []
+        for (var i = turns.length - 1; i >= 0; i--) {
+          var r = turns[i]
+          if (!r || r.kind !== 'assistant' || typeof r.body !== 'string') continue
+          var ts = tbMdTables(r.body)
+          for (var k = ts.length - 1; k >= 0; k--) list.push(ts[k])
+        }
+        return { list: list, key: ctx.key + '|tl|' + list.length }
+      })
+      .catch(function () { return { list: [], key: '' } })
+  }
+  function tbFromChat() {
+    tbChatTables().then(function (r) {
+      if (!r.list.length) { toast('剪貼簿和目前的對話裡都沒有表格（在終端機選取框線表格後，再按 Alt+M）'); return }
+      var again = Date.now() - tbm.at < 8000 && tbm.key === r.key
+      tbm.idx = again ? (tbm.idx + 1) % r.list.length : 0
+      tbm.key = r.key
+      var t = r.list[tbm.idx]
+      var md = tbMarkdown(t)
+      tbm.last = md
+      tbm.at = Date.now()
+      tbCopy(md, '已複製對話中' + (tbm.idx ? '倒數第 ' + (tbm.idx + 1) + ' 個' : '最新的') + '表格（' + t.head.length + ' 欄 × ' + t.rows.length + ' 列）' +
+        (r.list.length > 1 ? '　再按 Alt+M：更早的表格' : ''))
+    })
+  }
   window.addEventListener('keydown', function (e) {
     if (!(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyM') || sw.open) return
     e.preventDefault()
     e.stopPropagation()
-    if (!navigator.clipboard || !navigator.clipboard.readText) { toast('這個視窗不能讀取剪貼簿'); return }
+    if (!navigator.clipboard || !navigator.clipboard.readText) { tbFromChat(); return }
     navigator.clipboard.readText().then(function (text) {
       var t = tbParse(text)
-      if (!t) { toast('剪貼簿裡沒有表格（先在終端機選取框線表格再按 Alt+M）'); return }
-      tbCopy(tbMarkdown(t), '剪貼簿已轉成 Markdown 表格（' + t.head.length + ' 欄 × ' + t.rows.length + ' 列）')
-    }, function () { toast('沒有讀取剪貼簿的權限') })
+      if (!t || text.replace(/\s+$/, '') === tbm.last) { tbFromChat(); return }
+      var md = tbMarkdown(t)
+      tbm.last = md
+      tbm.at = 0
+      tbCopy(md, '剪貼簿已轉成 Markdown 表格（' + t.head.length + ' 欄 × ' + t.rows.length + ' 列）')
+    }, function () { tbFromChat() })
   }, true)
+
+  // ------------------------------------------------------------------ one layer at a time, one Esc rule
+  // Search, 外觀, the quota popover and the F1 sheet replace each other. Esc closes the topmost Desktop layer
+  // and nothing else (it used to also reach the terminal, or close the remote view).
+  function closeOverlays(keep) {
+    if (keep !== 'sr') srClose(false)
+    if (keep !== 'ap') apClose(false)
+    if (keep !== 'us') usClose()
+    if (keep !== 'ks') ksClose(false)
+    tbHide()
+  }
+  window.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || e.isComposing || sw.open) return
+    var a = document.activeElement
+    var inTerm = !!(a && a.closest && a.closest('.xterm'))
+    var stop = function () { e.preventDefault(); e.stopPropagation() }
+    if (tb.el && tb.el.parentNode) { tbHide(); stop(); return }
+    if (ks.el && ks.el.parentNode) { ksClose(true); stop(); return }
+    if (us.pop && !inTerm) { usClose(); stop(); return }
+    if (sr.el && sr.el.parentNode) { srClose(true); stop(); return }
+    if (ap.el && !ap.el.hidden && (!a || a === document.body || ap.el.contains(a))) { apClose(true); stop(); return }
+    // the 成品 panel handles its own Esc (clear the filter first); in a terminal Esc goes to the agent
+  }, true)
+
+  // ------------------------------------------------------------------ F1: every Desktop shortcut on one sheet
+  var ks = { el: null }
+  var KS = [
+    ['切換與檢視', [
+      ['Alt+`', '切換 session：按住 Alt，再按 ` 移動，放開 Alt 切換'],
+      ['Alt+Shift+`', '反方向移動'],
+      ['Alt+W', '跳到下一個等待回覆的 session'],
+      ['Alt+1／2／3', 'Terminal／Chat／並排'],
+      ['Alt+K', '指令面板：session、遠端 session、搜尋對話（終端機外也可以按 Ctrl+K）'],
+    ]],
+    ['找東西', [
+      ['Ctrl+Shift+F', '搜尋所有對話（本機＋遠端，中文也行）'],
+      ['Alt+O', '成品面板：這個 session 提到的檔案；再按一次移到面板，面板內再按就關閉'],
+      ['Ctrl+點擊', '終端機裡的檔名、Chat 裡的路徑 → 在成品面板開啟'],
+    ]],
+    ['終端機、Chat 與表格', [
+      ['Shift+Enter', '終端機內換行（不送出）'],
+      ['選取文字', '自動複製；選到框線表格時可以轉成 Markdown／Excel'],
+      ['Alt+M', '剪貼簿裡的表格轉成 Markdown；剪貼簿沒有時，複製目前對話最新的表格（連按＝更早的）'],
+      ['↑ ↓ j k', '在 Chat 裡捲動（先點一下 Chat，或用 Alt+2 切過去）'],
+    ]],
+    ['成品面板內', [
+      ['↑ ↓ ／ Enter', '選擇／開啟'],
+      ['Backspace／Alt+←', '返回上一個畫面'],
+      ['Alt+↑', '上一層資料夾'],
+      ['← →', '同資料夾的上一張／下一張（圖片、影片）'],
+      ['Ctrl+R', '重新載入'],
+    ]],
+    ['其他', [
+      ['Alt+,', '外觀：主題、字型、字體大小、終端機配色'],
+      ['Esc', '關閉最上層的面板或浮動視窗'],
+      ['F1', '開關這張表'],
+      ['Ctrl+滾輪', '整個視窗放大縮小'],
+    ]],
+    ['agent-deck 本身（焦點不在終端機或輸入框時）', [
+      ['/', '篩選 session'],
+      ['j／k、↑／↓', '在側欄移動，Enter 開啟'],
+      ['n', '新增 session'],
+      ['r', '重新命名'],
+      ['Shift+D', '關閉 session（保留紀錄）'],
+      ['Ctrl+Z', '復原刪除（30 秒內）'],
+      [']', '右側欄'],
+    ]],
+  ]
+  function ksKeys(text) {
+    var frag = document.createDocumentFragment()
+    String(text).split(/(\+|／|、|\s+)/).forEach(function (part) {
+      if (/^(\+|／|、|\s+)$/.test(part)) frag.appendChild(document.createTextNode(part))
+      else if (part) frag.appendChild(el('kbd', '', part))
+    })
+    return frag
+  }
+  function ksOpen() {
+    closeOverlays('ks')
+    if (!ks.el) {
+      ks.el = el('div', 'adk-ks')
+      ks.el.addEventListener('mousedown', function (e) { if (e.target === ks.el) ksClose(true) })
+      var box = el('div', 'adk-ks-box')
+      box.setAttribute('role', 'dialog')
+      box.setAttribute('aria-label', '快捷鍵')
+      box.tabIndex = -1
+      var head = el('div', 'adk-ks-head')
+      head.appendChild(el('span', 'adk-ks-title', '快捷鍵'))
+      head.appendChild(el('span', 'adk-ks-ver', 'Agent Deck Desktop v' + VERSION))
+      var x = el('button', 'adk-ap-x', '✕')
+      x.type = 'button'
+      x.title = '關閉（Esc／F1）'
+      x.addEventListener('click', function () { ksClose(true) })
+      head.appendChild(x)
+      box.appendChild(head)
+      var grid = el('div', 'adk-ks-grid')
+      KS.forEach(function (sec) {
+        var col = el('div', 'adk-ks-sec')
+        col.appendChild(el('div', 'adk-ks-st', sec[0]))
+        sec[1].forEach(function (row) {
+          var r = el('div', 'adk-ks-row')
+          var k = el('span', 'adk-ks-k')
+          if (/^[^A-Za-z]*[一-鿿]/.test(row[0])) k.textContent = row[0]; else k.appendChild(ksKeys(row[0]))
+          r.appendChild(k)
+          r.appendChild(el('span', 'adk-ks-d', row[1]))
+          col.appendChild(r)
+        })
+        grid.appendChild(col)
+      })
+      box.appendChild(grid)
+      box.addEventListener('keydown', function (e) {
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) return
+        e.stopPropagation()
+      })
+      ks.el.appendChild(box)
+    }
+    document.body.appendChild(ks.el)
+    ks.el.querySelector('.adk-ks-box').focus()
+  }
+  function ksClose(refocus) {
+    if (!ks.el || !ks.el.parentNode) return
+    ks.el.remove()
+    if (refocus) setTimeout(focusCurrent, 50)
+  }
+  function ksToggle() { if (ks.el && ks.el.parentNode) ksClose(true); else ksOpen() }
+  window.addEventListener('keydown', function (e) {
+    if (e.key !== 'F1' || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || sw.open) return
+    e.preventDefault()          // also keeps Edge's help page closed
+    e.stopPropagation()
+    ksToggle()
+  }, true)
+
+  // the status bar: Desktop's keys instead of agent-deck's (which show ⌘ and miss the Desktop ones)
+  function footHints() {
+    var footer = document.querySelector('.app .footer')
+    if (!footer) return
+    var h = footer.querySelector(':scope > .adk-hints')
+    if (!h) {
+      h = el('button', 'fkbd adk-hints')
+      h.type = 'button'
+      h.title = '所有快捷鍵（F1）'
+      ;[['Alt+K', '指令'], ['Alt+`', '切換'], ['Ctrl+Shift+F', '搜尋'], ['Alt+O', '成品'], ['F1', '快捷鍵']].forEach(function (x) {
+        var part = el('span', 'adk-hk')
+        part.appendChild(el('span', 'k', x[0]))
+        part.appendChild(document.createTextNode(' ' + x[1]))
+        h.appendChild(part)
+      })
+      h.addEventListener('click', function (e) { e.stopPropagation(); ksToggle() })
+    }
+    var first = footer.querySelector(':scope > .adk-usage, :scope > .adk-ap-btn, :scope > .adk-ver')
+    if (h.parentNode !== footer || (first && h.nextElementSibling !== first)) footer.insertBefore(h, first)
+  }
+
+  // ------------------------------------------------------------------ Ctrl+K: Desktop rows in agent-deck's palette
+  var pal = { q: null, rows: [], sel: 0 }
+  var PAL_CMDS = [
+    ['在所有對話中搜尋…', 'Ctrl+Shift+F', 'search find conversation 搜尋 對話 recall', function () { srOpen() }, true],
+    ['成品面板（這個 session 的檔案）', 'Alt+O', 'artifact files output 成品 檔案 預覽', function () { pvShowList(true) }],
+    ['下一個等待回覆的 session', 'Alt+W', 'waiting next 等待 回覆', function () { nextWaiting() }],
+    ['外觀設定', 'Alt+,', 'appearance theme font size 外觀 主題 字型 字體', function () { apOpen() }],
+    ['Desktop 快捷鍵', 'F1', 'help shortcuts keys 快捷鍵 說明', function () { ksOpen() }],
+  ]
+  // Alt+K: agent-deck's palette from anywhere. Its Ctrl+K never reaches it from a terminal (the terminal keeps
+  // Ctrl+K: delete to the end of the line), so hand it the key as if pressed outside.
+  window.addEventListener('keydown', function (e) {
+    if (!(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'KeyK') || sw.open) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (document.querySelector('.overlay > .cmdk')) return
+    closeOverlays('')
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur()
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true }))
+  }, true)
+  function palRun(row) {
+    var ov = document.querySelector('.overlay > .cmdk')
+    if (ov) ov.parentNode.click()             // agent-deck closes its palette on a backdrop click
+    setTimeout(row.run, 30)
+  }
+  function palRender(cmdk, input) {
+    pal.q = input.value
+    var q = input.value.trim(), lq = q.toLowerCase()
+    var rows = []
+    if (q) rows.push({ sec: 'DESKTOP', label: '在所有對話中搜尋「' + q + '」', tool: 'Ctrl+Enter', run: function () { srOpenWith(q) } })
+    PAL_CMDS.forEach(function (c) {
+      if (q && c[4]) return
+      if (!q || (c[0] + ' ' + c[2]).toLowerCase().indexOf(lq) >= 0) rows.push({ sec: 'DESKTOP', label: c[0], tool: c[1], run: c[3] })
+    })
+    if (q) {
+      allEntries().filter(function (it) { return it.kind === 'remote' && (it.title + ' ' + it.where + ' ' + it.group).toLowerCase().indexOf(lq) >= 0 })
+        .slice(0, 8).forEach(function (it) {
+          rows.push({ sec: 'REMOTE SESSIONS', label: it.title, tool: it.where + (it.status === 'waiting' ? ' · 等待回覆' : ''), run: function () { goTo(it) } })
+        })
+    }
+    pal.rows = rows
+    pal.sel = 0
+    var box = cmdk.querySelector(':scope > .adk-pal')
+    if (!box) { box = el('div', 'adk-pal'); cmdk.appendChild(box) }
+    box.replaceChildren()
+    var lastSec = ''
+    rows.forEach(function (r, i) {
+      if (r.sec !== lastSec) { box.appendChild(el('div', 'sec', r.sec)); lastSec = r.sec }
+      var row = el('div', 'row adk-pal-row')
+      row.setAttribute('data-adk-i', String(i))
+      row.appendChild(el('span', '', r.label))
+      row.appendChild(el('span', 'tool', r.tool))
+      row.addEventListener('mousedown', function (e) { e.preventDefault() })
+      row.addEventListener('click', function (e) { e.stopPropagation(); palRun(r) })
+      box.appendChild(row)
+    })
+    palMark(cmdk)
+  }
+  function palMark(cmdk) {
+    // agent-deck's own rows take ↑ ↓ Enter; ours do when nothing of agent-deck's matches
+    var empty = !!cmdk.querySelector('[data-testid="palette-empty"]')
+    var rows = cmdk.querySelectorAll('.adk-pal-row')
+    for (var i = 0; i < rows.length; i++) rows[i].classList.toggle('f', empty && i === pal.sel)
+    if (empty && rows[pal.sel]) rows[pal.sel].scrollIntoView({ block: 'nearest' })
+  }
+  function palScan() {
+    var cmdk = document.querySelector('.overlay > .cmdk')
+    if (!cmdk) { pal.q = null; return }
+    var input = cmdk.querySelector('input[data-testid="palette-input"]') || cmdk.querySelector('.inp input')
+    if (!input) return
+    if (!input.__adk) {
+      input.__adk = true
+      pal.q = null
+      input.addEventListener('input', function () { setTimeout(function () { palRender(cmdk, input) }, 0) })
+    }
+    if (!cmdk.querySelector(':scope > .adk-pal') || pal.q !== input.value) palRender(cmdk, input)
+    else palMark(cmdk)
+  }
+  document.addEventListener('keydown', function (e) {
+    var t = e.target
+    if (!t || t.tagName !== 'INPUT' || !t.closest || !t.closest('.overlay > .cmdk')) return
+    if (e.isComposing || e.keyCode === 229) return
+    var cmdk = t.closest('.cmdk')
+    var stop = function () { e.preventDefault(); e.stopPropagation() }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { var q = t.value.trim(); if (q) { stop(); palRun({ run: function () { srOpenWith(q) } }) } return }
+    if (!cmdk.querySelector('[data-testid="palette-empty"]') || !pal.rows.length) return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { stop(); pal.sel = (pal.sel + (e.key === 'ArrowDown' ? 1 : -1) + pal.rows.length) % pal.rows.length; palMark(cmdk) }
+    else if (e.key === 'Enter') { stop(); palRun(pal.rows[pal.sel] || pal.rows[0]) }
+  }, true)
+
+  // ------------------------------------------------------------------ once per new version: what changed
+  var NEWS = '額度數字不會再卡在舊資料；對話搜尋一次查所有機器，關掉就停止；成品面板跟著切換的 session；' +
+    'Alt+K 在終端機裡也能開指令面板（可搜尋對話、開遠端 session）；Alt+M 會抓對話裡的表格；淺色主題更清楚。'
+  function versionNews() {
+    if (VERSION === 'dev') return
+    var seen = lsGet('adk.seenVersion', '')
+    if (seen === VERSION) return
+    lsSet('adk.seenVersion', VERSION)
+    var card = el('div', 'adk-news')
+    card.setAttribute('role', 'status')
+    card.appendChild(el('div', 'adk-news-t', seen ? 'Agent Deck Desktop 已更新到 v' + VERSION : 'Agent Deck Desktop v' + VERSION))
+    card.appendChild(el('div', 'adk-news-b', seen ? NEWS : '狀態列右邊是常用的快捷鍵，按 F1 看全部。'))
+    var act = el('div', 'adk-news-a')
+    var close = function () { if (card.parentNode) card.remove() }
+    var keys = el('button', 'adk-pv-btn', '看快捷鍵（F1）')
+    keys.type = 'button'
+    keys.addEventListener('click', function () { close(); ksOpen() })
+    var ok = el('button', 'adk-pv-btn', '知道了')
+    ok.type = 'button'
+    ok.addEventListener('click', close)
+    act.appendChild(keys)
+    act.appendChild(ok)
+    card.appendChild(act)
+    document.body.appendChild(card)
+    setTimeout(close, 20000)
+  }
+  setTimeout(versionNews, 1500)
 
   // for troubleshooting from DevTools (F12): __adkDebug()
   try { Object.defineProperty(window, '__adkDebug', { value: function () { return { pv: pv, rterm: rterm, version: VERSION } } }) } catch (e) { /* ignore */ }
@@ -2816,15 +3310,15 @@
   var pvLastCtx = ''
   function pvScan() {
     pvMarkChat()
+    var ctx = pvCtx()
+    var key = ctx ? ctx.key : ''
+    var changed = key !== pvLastCtx
+    pvLastCtx = key
     if (!pv.open) return
     var app = document.querySelector('.app')
     if (app && pv.el && pv.el.parentNode !== app) app.appendChild(pv.el)
-    var ctx = pvCtx()
-    var key = ctx ? ctx.key : ''
-    if (key !== pvLastCtx) {
-      pvLastCtx = key
-      if (pv.view && pv.view.kind === 'list' && ctx && pv.view.ctx.key !== key) pvShowList(false)
-    }
+    // another session was selected: show its files (the file that was open stays one step back: ← / Backspace)
+    if (changed && ctx && pv.view && pv.view.ctx && pv.view.ctx.key !== key && pv.view.kind !== 'loading') pvShowList(false)
   }
 
   // ------------------------------------------------------------------ open-session channel

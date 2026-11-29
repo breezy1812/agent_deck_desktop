@@ -122,17 +122,18 @@ say "HELLO $(command -v "$AD")"
 say "VERSION ${ADK_VERSION:-dev}"
 kill_stale
 
+# ---- main loop: status snapshot for notifications + keep web/proxy alive
+LAST_RESTART=0
 WEB_WANTED=0
 if [ "$ADK_WEB" = "1" ]; then
+  WEB_WANTED=1                     # a failed first start (port busy, slow disk…) is retried every 30 s below
+  LAST_RESTART=$(date +%s)
   if start_web; then
-    WEB_WANTED=1
     start_proxy
     announce_web
   fi
 fi
 
-# ---- main loop: status snapshot for notifications + keep web/proxy alive
-LAST_RESTART=0
 while :; do
   out=$(timeout 60 "$AD" "${PROFILE_ARGS[@]}" list --json 2>"$RUN/list.err")
   rc=$?
