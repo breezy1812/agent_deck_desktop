@@ -67,6 +67,8 @@
 - **遠端 session**：左側「REMOTES」點一下，打開它的終端機，直接打字回覆。上方的 `Terminal | Chat | 並排` 和本機 session 一樣。終端機裡按 `Ctrl+Q` 會中斷連線，session 本身會繼續在 server 上執行；連線斷掉時，在終端機按 Enter 就重新連線。按「✕ 關閉」或切到其他 session 就回到原畫面。左上的 filter 也會篩選遠端 session。
   ![遠端 session：終端機與 Chat 並排](docs/remote-view.png)
 
+- **重啟整台 server 的 session**：REMOTES 裡每台 server 的標題列有「↻ 全部重啟」，按下並確認後，會對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（同時最多 3 個）。server 重開機後 tmux session 都消失時很有用。進度以通知顯示，失敗的會列出原因。
+
 - **成品面板**（agent 產生的檔案）：
   - 終端機裡的檔名滑過去會出現底線，**按住 Ctrl 點一下**就在右側打開。本機和遠端 session 都可以，Chat 裡用 `反引號` 標出的路徑直接點即可。
   - 相對路徑（例如 `outputs/plot.png`）以 session 的工作目錄為準；找不到時會在工作目錄裡搜尋同名路徑，只有一個就直接打開，有好幾個會讓你選。
@@ -255,7 +257,7 @@ Edge App 視窗 ──► 127.0.0.1:8440  adk_proxy.py（WSL 內，注入「並�
 要看斷線的原因：
 
 - **只是網路中斷、遠端 session 還在**：在終端機按 Enter，工具會重新連線，回到原本的畫面。
-- **遠端 server 重新開機**：server 上原本的 tmux session 通常已經結束。目前按 Enter 只會重新連線，**不會自動重新啟動 session**，所以畫面會出現錯誤，這是已知限制。請改在那台 server 上用 agent-deck 重新建立或啟動該 session，再回到視窗按 Enter。
+- **遠端 server 重新開機**：server 上原本的 tmux session 通常已經結束。按 Enter 只會重新連線，**不會自動重新啟動 session**，所以畫面會出現 `session ... is not running` 之類的錯誤。請按左側 REMOTES 裡該 server 標題列的 **「↻ 全部重啟」**，一次重啟那台 server 上的所有 session，再回到終端機按 Enter。
 
 </details>
 

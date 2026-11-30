@@ -30,7 +30,8 @@
                                           `agent-deck recall search` plus, for CJK words, a literal search
                                           of the transcript files
     GET  /sw.js                           agent-deck's service worker, told to leave /__adk/* alone
-    GET  /__adk/usage[?refresh=1]         Claude / Codex quota windows of this machine and every remote
+    POST /__adk/remote/restart?remote=..  {"ids": [..]}   restart sessions of a remote (NDJSON, one line each)
+    GET  /__adk/usage[?refresh=1]        Claude / Codex quota windows of this machine and every remote
     GET  /__adk/fs/raw/<key>/<loc>/<abs path>[?dl=1]
                                           the file's bytes (Range supported). <key> is an HMAC of
                                           the file's folder, so a previewed HTML page can load the
@@ -1318,6 +1319,71 @@ async def handle_usage(req, writer):
     await respond(writer, 200, data)
 
 
+# ---------------------------------------------------------------- restart a remote's sessions
+RESTART_MAX = 64
+RESTART_PARALLEL = 3
+RESTART_TIMEOUT = 90
+
+
+async def restart_one(remote, sid):
+    argv = [State.ad] + State.ad_args + ["remote", remote, "session", "restart", sid]
+    rc, out, err = await run_cli(argv, RESTART_TIMEOUT)
+    if rc == 0:
+        return {"id": sid, "ok": True}
+    text = (err or out.decode("utf-8", "replace") or "").strip().replace("\r", "")
+    return {"id": sid, "ok": False, "error": (text.splitlines() or ["exit %s" % rc])[-1][:300]}
+
+
+async def handle_restart(req, reader, writer):
+    """POST /__adk/remote/restart?remote=NAME  body {"ids": [...]}
+    -> one JSON line per session as it finishes: agent-deck remote NAME session restart <id>."""
+    length = int(req.get("content-length") or "0")
+    raw = await reader.readexactly(length) if 0 < length <= 65536 else b""
+    if req.method != "POST":
+        await respond(writer, 405, {"ok": False, "error": "POST only"})
+        return
+    if cross_site(req) or not same_origin(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    remote = (req.query.get("remote") or [""])[0]
+    try:
+        ids = json.loads(raw.decode("utf-8") or "{}").get("ids")
+    except (ValueError, AttributeError):
+        ids = None
+    ids = [x for x in dict.fromkeys(ids)] if isinstance(ids, list) else []
+    if (not REMOTE_RE.match(remote) or not ids or len(ids) > RESTART_MAX
+            or not all(isinstance(x, str) and SESSION_RE.match(x) for x in ids)):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    log("restart %d session(s) on %s" % (len(ids), remote))
+    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nCache-Control: no-store\r\n"
+                 b"X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    await writer.drain()
+    sem = asyncio.Semaphore(RESTART_PARALLEL)
+
+    async def job(sid):
+        async with sem:
+            return await restart_one(remote, sid)
+
+    tasks = {asyncio.ensure_future(job(x)): x for x in ids}
+    pending = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                try:
+                    res = t.result()
+                except Exception as e:  # noqa: BLE001 - one session failing must not end the others
+                    res = {"id": tasks[t], "ok": False, "error": str(e)[:200]}
+                writer.write((json.dumps(res) + "\n").encode("utf-8"))
+                await writer.drain()
+    finally:
+        # a window that went away does not cancel a restart already started on the server
+        for t in pending:
+            if not t.done():
+                t.cancel()
+
+
 # ---------------------------------------------------------------- remote terminal (WebSocket <-> PTY)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:+-]{0,63}$")
@@ -1585,6 +1651,8 @@ async def handle(reader, writer):
             await handle_fs(req, reader, writer)
         elif req.path == "/__adk/recall" and req.method == "GET":
             await handle_recall(req, reader, writer)
+        elif req.path == "/__adk/remote/restart":
+            await handle_restart(req, reader, writer)
         elif req.path == "/__adk/usage" and req.method == "GET":
             await handle_usage(req, writer)
         elif req.path.startswith("/__adk/"):

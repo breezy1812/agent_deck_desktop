@@ -130,6 +130,10 @@ html.adk-flash .term-wrap { animation: adk-flash 1.2s ease-out; }
 .adk-remotes .adk-rstate { font-size: 10px; color: var(--muted, #888); }
 .adk-remotes .adk-rstate.online { color: var(--adk-green); }
 .adk-remotes .adk-rstate.offline { color: var(--adk-red); }
+.adk-remotes .adk-rrestart { margin-left: auto; font: inherit; font-size: 10px; padding: 1px 6px; border-radius: 4px; cursor: pointer;
+  color: var(--muted, #888); background: transparent; border: 1px solid var(--border, rgba(128,128,128,.35)); }
+.adk-remotes .adk-rrestart:hover:not(:disabled) { color: var(--adk-yellow); border-color: var(--adk-yellow); }
+.adk-remotes .adk-rrestart:disabled { opacity: .6; cursor: default; }
 .adk-remotes .adk-rwait { font-size: 10px; color: var(--adk-yellow); }
 .adk-remotes .adk-rempty {
   padding: 4px 12px 6px calc(16px + 1 * var(--group-indent, 12px));

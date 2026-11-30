@@ -349,6 +349,59 @@
       })
   }
 
+  // "↻ 全部重啟": agent-deck remote <name> session restart <id> for every session of one server
+  // (e.g. after the server rebooted and its tmux sessions are gone). Run by the proxy, one result per session.
+  var restarting = {}
+  function restartRemote(r) {
+    var ids = liveSessions(r).map(function (s) { return s.id })
+    if (!ids.length || restarting[r.name]) return
+    if (!window.confirm('重啟 ' + r.name + ' 上的全部 ' + ids.length + ' 個 session？\n\n執行中的 session 會被中斷，已結束的會重新啟動。')) return
+    restarting[r.name] = true
+    renderRemotes()
+    var okN = 0, fails = []
+    function finish(note) {
+      restarting[r.name] = false
+      toast(note, 5000)
+      renderRemotes()
+      setTimeout(loadRemotes, 2000)
+    }
+    fetch('/__adk/remote/restart?remote=' + encodeURIComponent(r.name), {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ids })
+    }).then(function (res) {
+      if (!res.ok || !res.body) throw new Error('HTTP ' + res.status)
+      var reader = res.body.getReader(), dec = new TextDecoder(), buf = ''
+      function line(l) {
+        if (!l.trim()) return
+        var m; try { m = JSON.parse(l) } catch (e) { return }
+        if (m.ok) okN++
+        else fails.push((titleOf(r, m.id)) + '：' + (m.error || '失敗'))
+        toast(r.name + '：已處理 ' + (okN + fails.length) + ' / ' + ids.length, 1200)
+      }
+      function pump() {
+        return reader.read().then(function (x) {
+          if (x.done) { buf.split('\n').forEach(line); return }
+          buf += dec.decode(x.value, { stream: true })
+          var parts = buf.split('\n'); buf = parts.pop()
+          parts.forEach(line)
+          return pump()
+        })
+      }
+      return pump()
+    }).then(function () {
+      finish(fails.length
+        ? r.name + '：' + okN + ' 個已重啟，' + fails.length + ' 個失敗：' + fails.slice(0, 3).join('；')
+        : r.name + '：已重啟 ' + okN + ' 個 session')
+    }).catch(function (e) {
+      finish(r.name + ' 重啟失敗：' + String(e && e.message || e))
+    })
+  }
+  function titleOf(r, id) {
+    var ss = liveSessions(r)
+    for (var i = 0; i < ss.length; i++) if (ss[i].id === id) return ss[i].title || id
+    return id
+  }
+
   function groupHead(key, depth, name, badge, extra) {
     var h = el('div', 'side-group-head adk-rhead')
     h.style.setProperty('--depth', String(depth))
@@ -424,6 +477,15 @@
         var extra = el('span', 'adk-rextra')
         extra.appendChild(info)
         if (waiting) extra.appendChild(el('span', 'adk-rwait', '◐ ' + waiting))
+        var all = liveSessions(r)
+        if (r.online && all.length) {
+          var rb = el('button', 'adk-rrestart' + (restarting[r.name] ? ' busy' : ''), restarting[r.name] ? '重啟中…' : '↻ 全部重啟')
+          rb.type = 'button'
+          rb.title = '重啟 ' + r.name + ' 上所有 session（agent-deck remote ' + r.name + ' session restart）'
+          rb.disabled = !!restarting[r.name]
+          rb.addEventListener('click', function (e) { e.stopPropagation(); restartRemote(r) })
+          extra.appendChild(rb)
+        }
         var key = 'r:' + r.name
         frag.appendChild(groupHead(key, 1, r.name, '(' + ss.length + ')', extra))
         if (!isOpen(key)) return

@@ -26,6 +26,12 @@
 
 ---
 
+## v1.7.0（2026-11-30）
+
+新功能：
+
+- **REMOTES 的「↻ 全部重啟」**：每台 server 的標題列多一個按鈕，確認後對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（一次最多 3 個同時進行）。適合 server 重開機、tmux session 都消失之後一次救回來。進度會用通知顯示，失敗的 session 會列出原因，結束後清單自動更新。
+
 ## v1.6.0（2026-11-29）
 
 修正（v1.5.0 檢查出來的問題）：
