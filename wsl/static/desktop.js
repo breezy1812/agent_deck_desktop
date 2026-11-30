@@ -402,12 +402,9 @@
     return id
   }
 
+  // Start / Stop / Restart / Fork of ONE remote session, from the buttons in the remote view header
+  // (same four verbs and the same place as agent-deck's own header for local sessions).
   var remoteActionBusy = {}
-  var remoteMenu = null
-  function closeRemoteMenu() {
-    if (remoteMenu) remoteMenu.remove()
-    remoteMenu = null
-  }
   function remoteAction(r, s, action) {
     var key = r.name + '/' + s.id, title = ''
     if (remoteActionBusy[key]) return
@@ -421,8 +418,9 @@
         return
       }
     }
-    var label = { start: '啟動', restart: '重新啟動', fork: 'Fork' }[action]
+    var label = { start: '啟動', stop: '停止', restart: '重新啟動', fork: 'Fork' }[action]
     remoteActionBusy[key] = true
+    updateRemoteView()
     toast(label + '中：' + (s.title || s.id), 2500)
     fetch('/__adk/remote/action', {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
@@ -438,30 +436,10 @@
       toast(label + '失敗：' + String(e && e.message || e), 7000)
     }).then(function () {
       delete remoteActionBusy[key]
+      updateRemoteView()
       setTimeout(loadRemotes, 1000)
     })
   }
-  function showRemoteMenu(r, s, x, y) {
-    closeRemoteMenu()
-    var menu = el('div', 'adk-remote-menu')
-    menu.setAttribute('role', 'menu')
-    ;[['start', '▶ 啟動'], ['restart', '↻ 重新啟動'], ['fork', '⑂ Fork']].forEach(function (item) {
-      var button = el('button', '', item[1])
-      button.type = 'button'
-      button.setAttribute('role', 'menuitem')
-      button.disabled = !r.online || !!remoteActionBusy[r.name + '/' + s.id]
-      button.addEventListener('click', function (e) { e.stopPropagation(); closeRemoteMenu(); remoteAction(r, s, item[0]) })
-      menu.appendChild(button)
-    })
-    document.body.appendChild(menu)
-    remoteMenu = menu
-    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px'
-    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4)) + 'px'
-    menu.querySelector('button:not(:disabled)')?.focus()
-  }
-  document.addEventListener('click', function (e) { if (remoteMenu && !remoteMenu.contains(e.target)) closeRemoteMenu() })
-  window.addEventListener('resize', closeRemoteMenu)
-
   function groupHead(key, depth, name, badge, extra) {
     var h = el('div', 'side-group-head adk-rhead')
     h.style.setProperty('--depth', String(depth))
@@ -491,17 +469,6 @@
     var meta = el('div', 'meta')
     if (s.tool) meta.appendChild(el('span', 'tag', s.tool))
     row.appendChild(meta)
-    var actions = el('button', 'adk-rsess-actions', '⋯')
-    actions.type = 'button'
-    actions.title = 'Session 操作'
-    actions.setAttribute('aria-label', (s.title || s.id) + ' 的操作')
-    actions.addEventListener('click', function (e) {
-      e.stopPropagation()
-      var rect = actions.getBoundingClientRect()
-      showRemoteMenu(r, s, rect.right, rect.bottom)
-    })
-    row.appendChild(actions)
-    row.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); showRemoteMenu(r, s, e.clientX, e.clientY) })
     row.addEventListener('click', function (e) { e.stopPropagation(); openRemote(r.name, s.id) })
     return row
   }
@@ -625,6 +592,16 @@
     chip.appendChild(el('span', 'adk-rv-status-text'))
     head.appendChild(chip)
     head.appendChild(el('div', 'adk-rv-fill'))
+    ;[['stop', '□ Stop'], ['restart', '↻ Restart'], ['start', '▶ Start'], ['fork', '⑂ Fork']].forEach(function (a) {
+      var ab = el('button', 'adk-rv-btn adk-rv-act', a[1])
+      ab.type = 'button'
+      ab.setAttribute('data-act', a[0])
+      ab.addEventListener('click', function () {
+        var f = remoteView && findRemote(remoteView.name, remoteView.id)
+        if (f && f.session) remoteAction(f.remote, f.session, a[0])
+      })
+      head.appendChild(ab)
+    })
     var copy = el('button', 'adk-rv-btn', '複製 attach 指令')
     copy.type = 'button'
     copy.title = '在 WSL 終端機貼上執行，也能接到這個遠端 session'
@@ -678,6 +655,13 @@
     var status = s ? (s.status || 'idle') : (f && f.remote && !f.remote.online ? 'offline' : 'unknown')
     chip.className = 'status-chip adk-rv-status ' + status
     view.querySelector('.adk-rv-status-text').textContent = status + (s && s.tool ? ' · ' + s.tool : '')
+    // like the local header: a stopped / failed session offers Start, a live one offers Stop + Restart; Fork always
+    var down = status === 'stopped' || status === 'error'
+    Array.prototype.forEach.call(view.querySelectorAll('.adk-rv-act'), function (b) {
+      var act = b.getAttribute('data-act')
+      b.hidden = !s || (act === 'start' ? !down : act === 'fork' ? false : down)
+      b.disabled = !(f && f.remote && f.remote.online) || !!remoteActionBusy[remoteView.name + '/' + remoteView.id]
+    })
     view.querySelector('.adk-rv-note').textContent =
       'SSH → ' + remoteView.name + '　·　終端機內按 Ctrl+Q 會中斷連線（session 仍在 server 上執行）'
     applyRemoteMode(view)
@@ -3182,7 +3166,6 @@
     var a = document.activeElement
     var inTerm = !!(a && a.closest && a.closest('.xterm'))
     var stop = function () { e.preventDefault(); e.stopPropagation() }
-    if (remoteMenu) { closeRemoteMenu(); stop(); return }
     if (tb.el && tb.el.parentNode) { tbHide(); stop(); return }
     if (ks.el && ks.el.parentNode) { ksClose(true); stop(); return }
     if (us.pop && !inTerm) { usClose(); stop(); return }

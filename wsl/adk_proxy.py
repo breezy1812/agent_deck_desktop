@@ -1344,7 +1344,7 @@ async def handle_remote_action(req, reader, writer):
             title = title.strip()
         if (not isinstance(remote, str) or not REMOTE_RE.fullmatch(remote)
                 or not isinstance(sid, str) or not SESSION_RE.fullmatch(sid)
-                or action not in ("start", "restart", "fork")
+                or action not in ("start", "stop", "restart", "fork")
                 or not isinstance(title, str) or len(title) > 100
                 or (title and (action != "fork" or not re.fullmatch(r"[\w .-]+", title)))):
             raise ValueError("bad action")

@@ -135,23 +135,6 @@ html.adk-flash .term-wrap { animation: adk-flash 1.2s ease-out; }
 .adk-remotes .adk-rrestart:hover:not(:disabled) { color: var(--adk-yellow); border-color: var(--adk-yellow); }
 .adk-remotes .adk-rrestart:disabled { opacity: .6; cursor: default; }
 .adk-remotes .adk-rwait { font-size: 10px; color: var(--adk-yellow); }
-.adk-remotes .adk-rsess-actions {
-  flex: none; border: 0; padding: 2px 6px; border-radius: 4px; background: transparent;
-  color: var(--muted, #999); font: inherit; cursor: pointer;
-}
-.adk-remotes .adk-rsess-actions:hover, .adk-remotes .adk-rsess-actions:focus-visible {
-  color: var(--text-hi, #fff); background: rgba(127,127,127,.2);
-}
-.adk-remote-menu {
-  position: fixed; z-index: 10000; min-width: 150px; padding: 4px; border: 1px solid var(--border, #444);
-  border-radius: 6px; background: var(--panel, #222); box-shadow: 0 5px 20px rgba(0,0,0,.4);
-}
-.adk-remote-menu button {
-  display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: 4px;
-  background: transparent; color: var(--text, #ccc); font: inherit; text-align: left; cursor: pointer;
-}
-.adk-remote-menu button:hover:not(:disabled), .adk-remote-menu button:focus-visible { background: rgba(127,127,127,.2); }
-.adk-remote-menu button:disabled { opacity: .45; cursor: default; }
 .adk-remotes .adk-rempty {
   padding: 4px 12px 6px calc(16px + 1 * var(--group-indent, 12px));
   font-family: var(--mono, monospace); font-size: 11px; color: var(--muted, #888);
@@ -172,7 +155,9 @@ html.adk-remote-open .app .main { position: relative; }
   padding: 4px 10px; border: 1px solid var(--border, #444); border-radius: 4px;
   background: var(--panel, #222); color: var(--text, #ccc); cursor: pointer; white-space: nowrap;
 }
-.adk-remote-view .adk-rv-btn:hover { border-color: var(--accent, #7aa2f7); color: var(--text-hi, #fff); }
+.adk-remote-view .adk-rv-btn:disabled { opacity: .5; cursor: default; }
+.adk-remote-view .adk-rv-btn[hidden] { display: none; }
+.adk-remote-view .adk-rv-btn:hover:not(:disabled) { border-color: var(--accent, #7aa2f7); color: var(--text-hi, #fff); }
 .adk-remote-view .adk-rv-bar {
   display: flex; align-items: center; gap: 14px; padding: 10px 14px 0; flex-wrap: wrap;
 }
