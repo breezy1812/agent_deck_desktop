@@ -402,22 +402,35 @@
     return id
   }
 
+  // Same icons as agent-deck's own row buttons (its ICONS), so remote rows look like local ones.
+  var ICON = {
+    play: 'M6 4l14 8-14 8V4z', stop: 'M6 6h12v12H6z',
+    restart: 'M4 4v5h5 M20 20v-5h-5 M20 9a8 8 0 00-14-3 M4 15a8 8 0 0014 3',
+    fork: 'M6 3v6a3 3 0 003 3h6a3 3 0 013 3v3 M6 3v0 M6 21v-6 M18 21v0 M6 21v0 M6 9v0'
+  }
+  function svgIcon(d) {
+    var NS = 'http://www.w3.org/2000/svg'
+    var svg = document.createElementNS(NS, 'svg')
+    svg.setAttribute('width', '12'); svg.setAttribute('height', '12'); svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '2')
+    svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round')
+    var path = document.createElementNS(NS, 'path')
+    path.setAttribute('d', d)
+    svg.appendChild(path)
+    return svg
+  }
+  // a process is alive (so it can be stopped) unless stopped / failed; agent-deck's own rows only offered Stop for
+  // running / waiting, which left an idle session with a Start button
+  function isAlive(status) { return status !== 'stopped' && status !== 'error' && status !== 'offline' && status !== 'unknown' }
+
   // Start / Stop / Restart / Fork of ONE remote session, from the buttons in the remote view header
   // (same four verbs and the same place as agent-deck's own header for local sessions).
   var remoteActionBusy = {}
   function remoteAction(r, s, action) {
     var key = r.name + '/' + s.id, title = ''
     if (remoteActionBusy[key]) return
-    if (action === 'restart' && !window.confirm('重新啟動「' + (s.title || s.id) + '」？\n\n執行中的工作可能會被中斷。')) return
-    if (action === 'fork') {
-      title = window.prompt('為分支輸入名稱（留空使用預設名稱）：', '')
-      if (title === null) return
-      title = title.trim()
-      if (title.length > 100 || (title && !/^[\p{L}\p{N}_ .-]+$/u.test(title))) {
-        toast('名稱限 100 字以內，請使用文字、數字、空格、底線、點或連字號', 5000)
-        return
-      }
-    }
+    // like the local rows: no confirmation; Fork is named "<title>-fork"
+    if (action === 'fork') title = String(s.title || s.id).slice(0, 90) + '-fork'
     var label = { start: '啟動', stop: '停止', restart: '重新啟動', fork: 'Fork' }[action]
     remoteActionBusy[key] = true
     updateRemoteView()
@@ -469,6 +482,22 @@
     var meta = el('div', 'meta')
     if (s.tool) meta.appendChild(el('span', 'tag', s.tool))
     row.appendChild(meta)
+    var acts = el('div', 'actions')
+    acts.addEventListener('click', function (e) { e.stopPropagation() })
+    function mini(cls, title, icon, act) {
+      var b = el('button', 'mini' + (cls ? ' ' + cls : ''))
+      b.type = 'button'
+      b.title = title
+      b.appendChild(svgIcon(icon))
+      b.disabled = !r.online || !!remoteActionBusy[r.name + '/' + s.id]
+      b.addEventListener('click', function (e) { e.stopPropagation(); remoteAction(r, s, act) })
+      acts.appendChild(b)
+    }
+    if (isAlive(s.status || 'idle')) mini('', 'Stop', ICON.stop, 'stop')
+    else mini('good', 'Start', ICON.play, 'start')
+    mini('good', 'Restart', ICON.restart, 'restart')
+    if (s.canFork !== false) mini('fork', 'Fork', ICON.fork, 'fork')
+    row.appendChild(acts)
     row.addEventListener('click', function (e) { e.stopPropagation(); openRemote(r.name, s.id) })
     return row
   }
@@ -656,7 +685,7 @@
     chip.className = 'status-chip adk-rv-status ' + status
     view.querySelector('.adk-rv-status-text').textContent = status + (s && s.tool ? ' · ' + s.tool : '')
     // like the local header: a stopped / failed session offers Start, a live one offers Stop + Restart; Fork always
-    var down = status === 'stopped' || status === 'error'
+    var down = !!s && !isAlive(status)
     Array.prototype.forEach.call(view.querySelectorAll('.adk-rv-act'), function (b) {
       var act = b.getAttribute('data-act')
       b.hidden = !s || (act === 'start' ? !down : act === 'fork' ? false : down)
@@ -916,7 +945,46 @@
     if (name && id) { e.stopPropagation(); openRemote(name, id) }
   }, true)
 
+  // agent-deck's own row shows Start (not Stop) for an idle session, although its process is alive. Show Stop there,
+  // like running / waiting sessions, and make the click stop it.
+  function syncIdleStop() {
+    var btns = document.querySelectorAll('.sidebar .sess:not(.adk-rsess) .actions [data-testid="session-start-btn"]')
+    Array.prototype.forEach.call(btns, function (b) {
+      var row = b.closest('.sess'), path = b.querySelector('path')
+      if (!row || !path) return
+      var idle = !!row.querySelector('.dot.idle')
+      if (idle) {
+        if (!b.hasAttribute('data-adk-orig')) b.setAttribute('data-adk-orig', path.getAttribute('d') || ICON.play)
+        if (path.getAttribute('d') !== ICON.stop) path.setAttribute('d', ICON.stop)
+        b.title = 'Stop'; b.classList.remove('good'); b.setAttribute('data-adk-stop', '1')
+      } else if (b.hasAttribute('data-adk-stop')) {
+        path.setAttribute('d', b.getAttribute('data-adk-orig') || ICON.play)
+        b.title = 'Start'; b.classList.add('good'); b.removeAttribute('data-adk-stop')
+      }
+    })
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest && e.target.closest('.sidebar .sess:not(.adk-rsess) .actions [data-adk-stop]')
+    if (!b) return
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation()
+    var row = b.closest('.sess'), tt = row.querySelector('.tt'), title = tt ? tt.textContent : ''
+    fetch('/api/sessions', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.json() })
+      .then(function (d) {
+        var key = row.getAttribute('data-row-key') || ''
+        var c = ((d && d.sessions) || []).filter(function (x) {
+          return x.title === title && (!x.archivedAt || String(x.archivedAt).indexOf('0001') === 0)
+        })
+        if (c.length > 1) c = c.filter(function (x) { return key.indexOf(x.id) >= 0 })
+        if (c.length !== 1) throw new Error('找不到唯一符合的 session')
+        return fetch('/api/sessions/' + encodeURIComponent(c[0].id) + '/stop', { method: 'POST', credentials: 'same-origin' })
+      })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status) })
+      .catch(function (err) { toast('停止失敗：' + String(err && err.message || err), 5000) })
+  }, true)
+
   function scanRemotes() {
+    syncIdleStop()
     var list = document.querySelector('.sidebar .side-list')
     if (list && remotes.data) {
       var sec = list.querySelector(':scope > .adk-remotes')

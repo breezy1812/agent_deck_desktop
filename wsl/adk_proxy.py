@@ -1346,7 +1346,7 @@ async def handle_remote_action(req, reader, writer):
                 or not isinstance(sid, str) or not SESSION_RE.fullmatch(sid)
                 or action not in ("start", "stop", "restart", "fork")
                 or not isinstance(title, str) or len(title) > 100
-                or (title and (action != "fork" or not re.fullmatch(r"[\w .-]+", title)))):
+                or (title and (action != "fork" or re.search(r"[\x00-\x1f\x7f]", title)))):
             raise ValueError("bad action")
     except (ValueError, AttributeError, UnicodeError, asyncio.IncompleteReadError):
         await respond(writer, 400, {"ok": False, "error": "bad-request"})

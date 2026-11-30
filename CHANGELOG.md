@@ -31,7 +31,9 @@
 新功能：
 
 - **REMOTES 的「↻ 全部重啟」**：每台 server 的標題列多一個按鈕，確認後對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（一次最多 3 個同時進行）。適合 server 重開機、tmux session 都消失之後一次救回來。進度會用通知顯示，失敗的 session 會列出原因，結束後清單自動更新。
-- **遠端 session 的 Stop / Restart / Fork / Start 按鈕**：打開遠端 session 時，上方標題列和本機 session 一樣有這幾個按鈕（已停止的顯示 Start），對應 `agent-deck remote <server> session start|stop|restart|fork`。Stop 與 Restart 會先確認；Fork 可以輸入名稱。
+- **遠端 session 的 Stop / Restart / Fork / Start 按鈕**：滑鼠移到 REMOTES 裡的 session 列，會出現和本機 session 一樣的小按鈕；打開 session 後，上方標題列也有。對應 `agent-deck remote <server> session start|stop|restart|fork`。操作方式和本機一致：不另外確認，Fork 命名為「原名稱-fork」。
+- **idle 的 session 現在可以 Stop**：agent-deck 原本只有 running／waiting 才顯示 Stop，idle（程序其實還活著）卻顯示 Start。本機與遠端的 idle session 現在都顯示 Stop，只有 stopped／error 才顯示 Start。
+- **stopped 的圓點改成方形（■）**：原本和 idle 的圓點顏色太接近，不容易分辨；方形和狀態篩選用的 ■ 一致。
 
 ## v1.6.0（2026-11-29）
 
