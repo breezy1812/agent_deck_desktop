@@ -250,6 +250,16 @@ Edge App 視窗 ──► 127.0.0.1:8440  adk_proxy.py（WSL 內，注入「並�
 </details>
 
 <details>
+<summary><b>遠端終端機顯示「連線已結束」：Enter 重新連線有用嗎？</b></summary>
+
+要看斷線的原因：
+
+- **只是網路中斷、遠端 session 還在**：在終端機按 Enter，工具會重新連線，回到原本的畫面。
+- **遠端 server 重新開機**：server 上原本的 tmux session 通常已經結束。目前按 Enter 只會重新連線，**不會自動重新啟動 session**，所以畫面會出現錯誤，這是已知限制。請改在那台 server 上用 agent-deck 重新建立或啟動該 session，再回到視窗按 Enter。
+
+</details>
+
+<details>
 <summary><b>成品面板：Ctrl+點擊檔名沒反應</b></summary>
 
 - 先確認滑過檔名時有出現底線；沒有底線代表那段文字不像路徑（例如中間有空格）。可以改按 `Alt+O` 從清單打開，或從「工作目錄」一路點進去
