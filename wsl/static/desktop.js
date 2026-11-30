@@ -332,6 +332,61 @@
     return null
   }
 
+  // "Seen": agent-deck turns a waiting session into idle once somebody looked at it, but only its own TUI records
+  // that (neither `remote attach` nor the CLI does), so a remote session that finished stays "waiting" (blinking)
+  // forever. Remember here which waiting sessions this window has shown: they are drawn as idle until the session
+  // leaves "waiting" (it ran again) or its last_activity_at changes. Display only; nothing is written to the server.
+  var SEEN_KEY = 'adk.remoteSeen'
+  var seen = {}
+  try { seen = JSON.parse(lsGet(SEEN_KEY, '{}')) || {} } catch (e) { seen = {} }
+  function effStatus(name, s) {
+    var st = (s && s.status) || 'idle'
+    return st === 'waiting' && seen[name + '/' + s.id] ? 'idle' : st
+  }
+  function updateSeen() {
+    var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+    var changed = false
+    var onScreen = document.visibilityState === 'visible'      // a minimized window has not shown anything
+    var now = Date.now()
+    rs.forEach(function (r) {
+      var present = {}
+      liveSessions(r).forEach(function (s) {
+        var key = r.name + '/' + s.id, act = String(s.last_activity_at || '')
+        present[key] = true
+        if (s.status !== 'waiting') {
+          if (seen[key]) { delete seen[key]; changed = true }
+          return
+        }
+        if (seen[key] && seen[key].act !== act) { delete seen[key]; changed = true }       // new activity since it was seen
+        if (!seen[key] && onScreen && remoteView && remoteView.name === r.name && remoteView.id === s.id) {
+          seen[key] = { at: Date.now(), act: act }; changed = true                          // it is on screen right now
+        }
+      })
+      if (r.online && !r.stale) {                                                           // forget sessions that no longer exist
+        Object.keys(seen).forEach(function (key) {
+          if (key.indexOf(r.name + '/') === 0 && !present[key]) { delete seen[key]; changed = true }
+        })
+      }
+    })
+    var names = {}
+    rs.forEach(function (r) { names[r.name] = true })
+    Object.keys(seen).forEach(function (key) {
+      var i = key.indexOf('/'), expired = now - ((seen[key] && seen[key].at) || 0) > 30 * 86400000
+      if (expired || (rs.length && !names[key.slice(0, i)])) { delete seen[key]; changed = true }
+    })
+    if (changed) lsSet(SEEN_KEY, JSON.stringify(seen))
+    return changed
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && updateSeen()) { renderRemotes(); if (remoteView) updateRemoteView() }
+  })
+  window.addEventListener('storage', function (e) {
+    if (e.key !== SEEN_KEY) return
+    try { seen = JSON.parse(e.newValue || '{}') || {} } catch (err) { seen = {} }
+    renderRemotes(); if (remoteView) updateRemoteView()
+  })
+
   function loadRemotes() {
     clearTimeout(remotes.timer)
     fetch('/api/remotes', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
@@ -343,6 +398,7 @@
       .then(function (d) { if (d || !remotes.error) remotes.data = d })
       .catch(function (e) { remotes.error = String(e && e.message || e) })
       .then(function () {
+        updateSeen()
         renderRemotes()
         if (remoteView) updateRemoteView()
         remotes.timer = setTimeout(loadRemotes, document.visibilityState === 'visible' ? 10000 : 30000)
@@ -473,7 +529,7 @@
     row.title = r.name + (s.path ? ' · ' + s.path : '')
     row.appendChild(el('span', 'sig', '›'))
     var line = el('div', 'titleline')
-    var dot = el('span', 'dot ' + (s.status || 'idle'))
+    var dot = el('span', 'dot ' + effStatus(r.name, s))
     dot.style.width = '7px'
     dot.style.height = '7px'
     line.appendChild(dot)
@@ -493,7 +549,7 @@
       b.addEventListener('click', function (e) { e.stopPropagation(); remoteAction(r, s, act) })
       acts.appendChild(b)
     }
-    if (isAlive(s.status || 'idle')) mini('', 'Stop', ICON.stop, 'stop')
+    if (isAlive(effStatus(r.name, s))) mini('', 'Stop', ICON.stop, 'stop')
     else mini('good', 'Start', ICON.play, 'start')
     mini('good', 'Restart', ICON.restart, 'restart')
     if (s.canFork !== false) mini('fork', 'Fork', ICON.fork, 'fork')
@@ -540,7 +596,7 @@
         }
         var info = el('span', 'adk-rstate ' + (r.online ? 'online' : 'offline'),
           r.stale ? 'stale' : r.online ? (r.latencyMs ? r.latencyMs + 'ms' : 'online') : 'offline')
-        var waiting = ss.filter(function (s) { return s.status === 'waiting' }).length
+        var waiting = ss.filter(function (s) { return effStatus(r.name, s) === 'waiting' }).length
         var extra = el('span', 'adk-rextra')
         extra.appendChild(info)
         if (waiting) extra.appendChild(el('span', 'adk-rwait', '◐ ' + waiting))
@@ -681,7 +737,7 @@
     view.querySelector('.adk-rv-group').textContent = (s && s.group ? s.group : 'default') + ' /'
     view.querySelector('.adk-rv-title').textContent = s ? (s.title || s.id) : remoteView.id
     var chip = view.querySelector('.adk-rv-status')
-    var status = s ? (s.status || 'idle') : (f && f.remote && !f.remote.online ? 'offline' : 'unknown')
+    var status = s ? effStatus(remoteView.name, s) : (f && f.remote && !f.remote.online ? 'offline' : 'unknown')
     chip.className = 'status-chip adk-rv-status ' + status
     view.querySelector('.adk-rv-status-text').textContent = status + (s && s.tool ? ' · ' + s.tool : '')
     // like the local header: a stopped / failed session offers Start, a live one offers Stop + Restart; Fork always
@@ -900,6 +956,7 @@
     try { sessionStorage.setItem(REMOTE_VIEW_KEY, JSON.stringify(remoteView)) } catch (e) { /* ignore */ }
     root.classList.add('adk-remote-open')
     if (typeof touchMru === 'function') touchMru('r:' + name + '/' + id)
+    updateSeen()
     updateRemoteView()
     renderRemotes()
   }
@@ -1052,7 +1109,7 @@
     rs.forEach(function (r) {
       liveSessions(r).forEach(function (s) {
         list.push({ key: 'r:' + r.name + '/' + s.id, kind: 'remote', name: r.name, id: s.id, title: s.title || s.id,
-          status: s.status || 'idle', tool: s.tool || '', group: s.group || '', where: r.name })
+          status: effStatus(r.name, s), tool: s.tool || '', group: s.group || '', where: r.name })
       })
     })
     return list

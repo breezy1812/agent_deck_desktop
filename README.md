@@ -68,6 +68,7 @@
   滑鼠移到遠端 session 那一列，右側會出現和本機 session 一樣的小按鈕：**Stop**（已停止或出錯的 session 顯示 **Start**）、**Restart**、**Fork**；打開 session 後，上方標題列也有同樣的按鈕。和本機一樣不會再確認；Fork 會建立名為「原名稱-fork」的新 session，是否可用取決於遠端 agent-deck 和該 session 的工具。server 重開後若原本的程序已停止，按 **Start** 再回終端機按 Enter 連線。
   ![遠端 session：終端機與 Chat 並排](docs/remote-view.png)
 
+- **遠端 session 的「已看過」**：遠端 session 回完話會是 waiting（閃爍的黃燈）。你在 Desktop 打開並看過它之後，圓點會改成 idle（灰色），直到它再次執行或有新活動才變回 waiting（視窗最小化時不算看過）。這是 Desktop 自己記住的顯示，不會改動遠端 agent-deck 的狀態。如果它在兩次更新（約 10 秒）之間又跑完一輪，可能不會變回 waiting。
 - **重啟整台 server 的 session**：REMOTES 裡每台 server 的標題列有「↻ 全部重啟」，按下並確認後，會對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（同時最多 3 個）。server 重開機後 tmux session 都消失時很有用。進度以通知顯示，失敗的會列出原因。
 
 - **成品面板**（agent 產生的檔案）：
