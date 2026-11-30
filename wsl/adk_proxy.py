@@ -1325,6 +1325,43 @@ RESTART_PARALLEL = 3
 RESTART_TIMEOUT = 90
 
 
+async def handle_remote_action(req, reader, writer):
+    """Run a single explicitly selected remote session action."""
+    if req.method != "POST":
+        await respond(writer, 405, {"ok": False, "error": "POST only"})
+        return
+    if cross_site(req) or not same_origin(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    try:
+        length = int(req.get("content-length") or "0")
+        if not 0 < length <= 4096:
+            raise ValueError("bad length")
+        data = json.loads((await reader.readexactly(length)).decode("utf-8"))
+        remote, sid, action = data.get("remote"), data.get("id"), data.get("action")
+        title = data.get("title", "")
+        if isinstance(title, str):
+            title = title.strip()
+        if (not isinstance(remote, str) or not REMOTE_RE.fullmatch(remote)
+                or not isinstance(sid, str) or not SESSION_RE.fullmatch(sid)
+                or action not in ("start", "restart", "fork")
+                or not isinstance(title, str) or len(title) > 100
+                or (title and (action != "fork" or not re.fullmatch(r"[\w .-]+", title)))):
+            raise ValueError("bad action")
+    except (ValueError, AttributeError, UnicodeError, asyncio.IncompleteReadError):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    argv = [State.ad] + State.ad_args + ["remote", remote, "session", action, sid]
+    if title:
+        argv += ["-t", title]
+    rc, out, err = await run_cli(argv, RESTART_TIMEOUT)
+    output = out.decode("utf-8", "replace")
+    message = ((err or output) if rc else output).strip().replace("\r", "")
+    if rc and not message:
+        message = "exit %s" % rc
+    await respond(writer, 200, {"ok": rc == 0, "message": message[-1000:]})
+
+
 async def restart_one(remote, sid):
     argv = [State.ad] + State.ad_args + ["remote", remote, "session", "restart", sid]
     rc, out, err = await run_cli(argv, RESTART_TIMEOUT)
@@ -1653,6 +1690,8 @@ async def handle(reader, writer):
             await handle_recall(req, reader, writer)
         elif req.path == "/__adk/remote/restart":
             await handle_restart(req, reader, writer)
+        elif req.path == "/__adk/remote/action":
+            await handle_remote_action(req, reader, writer)
         elif req.path == "/__adk/usage" and req.method == "GET":
             await handle_usage(req, writer)
         elif req.path.startswith("/__adk/"):

@@ -402,6 +402,66 @@
     return id
   }
 
+  var remoteActionBusy = {}
+  var remoteMenu = null
+  function closeRemoteMenu() {
+    if (remoteMenu) remoteMenu.remove()
+    remoteMenu = null
+  }
+  function remoteAction(r, s, action) {
+    var key = r.name + '/' + s.id, title = ''
+    if (remoteActionBusy[key]) return
+    if (action === 'restart' && !window.confirm('重新啟動「' + (s.title || s.id) + '」？\n\n執行中的工作可能會被中斷。')) return
+    if (action === 'fork') {
+      title = window.prompt('為分支輸入名稱（留空使用預設名稱）：', '')
+      if (title === null) return
+      title = title.trim()
+      if (title.length > 100 || (title && !/^[\p{L}\p{N}_ .-]+$/u.test(title))) {
+        toast('名稱限 100 字以內，請使用文字、數字、空格、底線、點或連字號', 5000)
+        return
+      }
+    }
+    var label = { start: '啟動', restart: '重新啟動', fork: 'Fork' }[action]
+    remoteActionBusy[key] = true
+    toast(label + '中：' + (s.title || s.id), 2500)
+    fetch('/__adk/remote/action', {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remote: r.name, id: s.id, action: action, title: title })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      return res.json()
+    }).then(function (data) {
+      if (!data.ok) throw new Error(data.message || '操作失敗')
+      toast(label + '：' + (data.message || '指令已完成'), 6000)
+    }).catch(function (e) {
+      toast(label + '失敗：' + String(e && e.message || e), 7000)
+    }).then(function () {
+      delete remoteActionBusy[key]
+      setTimeout(loadRemotes, 1000)
+    })
+  }
+  function showRemoteMenu(r, s, x, y) {
+    closeRemoteMenu()
+    var menu = el('div', 'adk-remote-menu')
+    menu.setAttribute('role', 'menu')
+    ;[['start', '▶ 啟動'], ['restart', '↻ 重新啟動'], ['fork', '⑂ Fork']].forEach(function (item) {
+      var button = el('button', '', item[1])
+      button.type = 'button'
+      button.setAttribute('role', 'menuitem')
+      button.disabled = !r.online || !!remoteActionBusy[r.name + '/' + s.id]
+      button.addEventListener('click', function (e) { e.stopPropagation(); closeRemoteMenu(); remoteAction(r, s, item[0]) })
+      menu.appendChild(button)
+    })
+    document.body.appendChild(menu)
+    remoteMenu = menu
+    menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px'
+    menu.style.top = Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4)) + 'px'
+    menu.querySelector('button:not(:disabled)')?.focus()
+  }
+  document.addEventListener('click', function (e) { if (remoteMenu && !remoteMenu.contains(e.target)) closeRemoteMenu() })
+  window.addEventListener('resize', closeRemoteMenu)
+
   function groupHead(key, depth, name, badge, extra) {
     var h = el('div', 'side-group-head adk-rhead')
     h.style.setProperty('--depth', String(depth))
@@ -431,6 +491,17 @@
     var meta = el('div', 'meta')
     if (s.tool) meta.appendChild(el('span', 'tag', s.tool))
     row.appendChild(meta)
+    var actions = el('button', 'adk-rsess-actions', '⋯')
+    actions.type = 'button'
+    actions.title = 'Session 操作'
+    actions.setAttribute('aria-label', (s.title || s.id) + ' 的操作')
+    actions.addEventListener('click', function (e) {
+      e.stopPropagation()
+      var rect = actions.getBoundingClientRect()
+      showRemoteMenu(r, s, rect.right, rect.bottom)
+    })
+    row.appendChild(actions)
+    row.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); showRemoteMenu(r, s, e.clientX, e.clientY) })
     row.addEventListener('click', function (e) { e.stopPropagation(); openRemote(r.name, s.id) })
     return row
   }
@@ -3111,6 +3182,7 @@
     var a = document.activeElement
     var inTerm = !!(a && a.closest && a.closest('.xterm'))
     var stop = function () { e.preventDefault(); e.stopPropagation() }
+    if (remoteMenu) { closeRemoteMenu(); stop(); return }
     if (tb.el && tb.el.parentNode) { tbHide(); stop(); return }
     if (ks.el && ks.el.parentNode) { ksClose(true); stop(); return }
     if (us.pop && !inTerm) { usClose(); stop(); return }

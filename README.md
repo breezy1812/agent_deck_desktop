@@ -65,6 +65,7 @@
 - **並排**：選一個 session，按上方的 `Terminal | Chat | 並排` 裡的「並排」。按 Terminal 或 Chat 就回到單一畫面。設定會被記住。
 - **通知**：session 變成 waiting 時跳通知，點通知直接切換到那個 session。系統匣右鍵選單也會列出所有等待中的 session，點一下就能開啟。
 - **遠端 session**：左側「REMOTES」點一下，打開它的終端機，直接打字回覆。上方的 `Terminal | Chat | 並排` 和本機 session 一樣。終端機裡按 `Ctrl+Q` 會中斷連線，session 本身會繼續在 server 上執行；連線斷掉時，在終端機按 Enter 就重新連線。按「✕ 關閉」或切到其他 session 就回到原畫面。左上的 filter 也會篩選遠端 session。
+  每個遠端 session 的「⋯」或右鍵選單可啟動、重新啟動或 Fork。重新啟動會先確認；Fork 是否可用取決於遠端 agent-deck 和該 session 的工具。server 重開後若原本的程序已停止，可先選「啟動」，再回終端機按 Enter 連線。
   ![遠端 session：終端機與 Chat 並排](docs/remote-view.png)
 
 - **重啟整台 server 的 session**：REMOTES 裡每台 server 的標題列有「↻ 全部重啟」，按下並確認後，會對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（同時最多 3 個）。server 重開機後 tmux session 都消失時很有用。進度以通知顯示，失敗的會列出原因。
