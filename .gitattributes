@@ -1,0 +1,20 @@
+# 預設：自動判斷文字檔，提交時一律存成 LF
+* text=auto
+
+# 在 WSL（bash / python）裡執行的檔案：checkout 後也必須是 LF，否則 CRLF 會讓腳本出錯
+*.sh   text eol=lf
+*.py   text eol=lf
+wsl/** text eol=lf
+
+# Windows 端的腳本：checkout 後用 CRLF
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
+*.vbs  text eol=crlf
+
+# 文件與靜態檔
+*.md   text eol=lf
+*.js   text eol=lf
+*.css  text eol=lf
+
+# 圖片是二進位檔，不要轉換
+*.png  binary
