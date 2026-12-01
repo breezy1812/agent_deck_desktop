@@ -1363,7 +1363,12 @@ async def handle_remote_action(req, reader, writer):
 
 
 async def restart_one(remote, sid):
-    argv = [State.ad] + State.ad_args + ["remote", remote, "session", "restart", sid]
+    return await session_verb(remote, sid, "restart")
+
+
+async def session_verb(remote, sid, verb):
+    """agent-deck remote <name> session <verb> <id> -> {"id", "ok"[, "error"]}"""
+    argv = [State.ad] + State.ad_args + ["remote", remote, "session", verb, sid]
     rc, out, err = await run_cli(argv, RESTART_TIMEOUT)
     if rc == 0:
         return {"id": sid, "ok": True}
@@ -1419,6 +1424,114 @@ async def handle_restart(req, reader, writer):
         for t in pending:
             if not t.done():
                 t.cancel()
+
+
+# ---------------------------------------------------------------- create a session on a remote
+# agent-deck remote <name> add <path> -t .. -c .. [-g ..] -json   (forwarded to that server; flags go AFTER the path)
+# The path must be one an existing session of that server already uses.
+TOOL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+async def remote_session_paths(remote):
+    """{normalised path: path as the server reports it} of the sessions of one remote; (None, reason) when the list could
+    not be read (unreachable, timeout, not JSON) so the caller can say so instead of blaming the path."""
+    rc, out, err = await run_cli([State.ad] + State.ad_args + ["remote", "sessions", remote, "--json"], 60)
+    try:
+        rows = json.loads(out.decode("utf-8", "replace") or "null")
+    except ValueError:
+        rows = None
+    if isinstance(rows, dict):
+        rows = rows.get("sessions")
+    if rc != 0 or not isinstance(rows, list):
+        return None, ((err or "").strip().splitlines() or ["無法讀取 %s 的 session 清單" % remote])[-1][:300]
+    found = {}
+    for s in rows:
+        p = s.get("path") if isinstance(s, dict) else None
+        if isinstance(p, str) and p.startswith("/"):
+            found[posixpath.normpath(p)] = p
+    return found, ""
+
+
+async def handle_remote_capabilities(req, writer):
+    """GET /__adk/remote/capabilities?remote=NAME -> {"ok", "tools": [..], "default": ".."} (read-only)."""
+    if cross_site(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    remote = (req.query.get("remote") or [""])[0]
+    if not REMOTE_RE.match(remote):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    rc, out, err = await run_cli([State.ad] + State.ad_args + ["remote", remote, "add", "--capabilities", "--json"], 60)
+    try:
+        data = json.loads(out.decode("utf-8", "replace"))
+    except ValueError:
+        data = None
+    if rc != 0 or not isinstance(data, dict):
+        await respond(writer, 200, {"ok": False, "error": ((err or "").strip().splitlines() or ["no answer"])[-1][:300]})
+        return
+    tools = [str(t.get("name")) for t in (data.get("tools") or []) if isinstance(t, dict) and TOOL_RE.match(str(t.get("name") or ""))]
+    await respond(writer, 200, {"ok": True, "tools": tools, "default": str(data.get("default_tool") or "")})
+
+
+async def handle_remote_create(req, reader, writer):
+    """POST /__adk/remote/create {"remote","path","title","tool","group","start"} -> {"ok","id","started","message"}"""
+    if req.method != "POST":
+        await respond(writer, 405, {"ok": False, "error": "POST only"})
+        return
+    if cross_site(req) or not same_origin(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    try:
+        length = int(req.get("content-length") or "0")
+        if not 0 < length <= 8192:
+            raise ValueError("bad length")
+        data = json.loads((await reader.readexactly(length)).decode("utf-8"))
+        remote, path, tool = data.get("remote"), data.get("path"), data.get("tool")
+        title, group, start = data.get("title") or "", data.get("group") or "", bool(data.get("start"))
+        if (not isinstance(remote, str) or not REMOTE_RE.fullmatch(remote)
+                or not isinstance(path, str) or not path.startswith("/") or len(path) > 1024 or CTRL_RE.search(path)
+                or not isinstance(tool, str) or not TOOL_RE.fullmatch(tool)
+                or not isinstance(title, str) or len(title.strip()) > 100 or CTRL_RE.search(title)
+                or not isinstance(group, str) or len(group.strip()) > 200 or CTRL_RE.search(group)):
+            raise ValueError("bad request")
+        title, group = title.strip(), group.strip()
+    except (ValueError, AttributeError, UnicodeError, asyncio.IncompleteReadError):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    known, why = await remote_session_paths(remote)
+    if known is None:
+        await respond(writer, 200, {"ok": False, "message": why})
+        return
+    path = known.get(posixpath.normpath(path))
+    if path is None:
+        await respond(writer, 200, {"ok": False, "message": "這個路徑不是 %s 上現有 session 的路徑" % remote})
+        return
+    # -t=<value> so a title or group that starts with '-' is never taken for a flag
+    argv = [State.ad] + State.ad_args + ["remote", remote, "add", path, "-c", tool, "-json"]
+    if title:
+        argv.append("-t=" + title)
+    if group:
+        argv.append("-g=" + group)
+    log("create session on %s (%s, %s)" % (remote, tool, path))
+    rc, out, err = await run_cli(argv, RESTART_TIMEOUT)
+    text = out.decode("utf-8", "replace")
+    try:
+        made = json.loads(text)
+    except ValueError:
+        made = None
+    if rc != 0 or not isinstance(made, dict) or not made.get("success") or not made.get("id"):
+        msg = (err or text or "").strip().replace("\r", "")
+        await respond(writer, 200, {"ok": False, "message": ((msg.splitlines() or ["exit %s" % rc])[-1])[:300]})
+        return
+    sid = str(made["id"])
+    started, warn = False, ""
+    if start and SESSION_RE.match(sid):
+        res = await session_verb(remote, sid, "start")
+        started = res["ok"]
+        if not started:
+            warn = "已建立，但啟動失敗：" + res.get("error", "")
+    await respond(writer, 200, {"ok": True, "id": sid, "started": started, "warn": warn})
 
 
 # ---------------------------------------------------------------- remote terminal (WebSocket <-> PTY)
@@ -1690,6 +1803,10 @@ async def handle(reader, writer):
             await handle_recall(req, reader, writer)
         elif req.path == "/__adk/remote/restart":
             await handle_restart(req, reader, writer)
+        elif req.path == "/__adk/remote/create":
+            await handle_remote_create(req, reader, writer)
+        elif req.path == "/__adk/remote/capabilities" and req.method == "GET":
+            await handle_remote_capabilities(req, writer)
         elif req.path == "/__adk/remote/action":
             await handle_remote_action(req, reader, writer)
         elif req.path == "/__adk/usage" and req.method == "GET":

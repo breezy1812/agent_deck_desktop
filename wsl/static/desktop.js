@@ -452,6 +452,97 @@
       finish(r.name + ' 重啟失敗：' + String(e && e.message || e))
     })
   }
+  // "＋ New": create a session on one server. The path can only be one an existing session of that server uses
+  // (the server refuses anything else too); the tools come from that server's own agent-deck.
+  var newDlg = null
+  function closeNewDlg() { if (newDlg) newDlg.remove(); newDlg = null }
+  function newRemoteSession(r) {
+    closeNewDlg()
+    var paths = []
+    ;(r.sessions || []).forEach(function (s) { if (s && s.path && paths.indexOf(s.path) < 0) paths.push(s.path) })
+    if (!paths.length) { toast(r.name + ' 上沒有現有的 session，沒有可選的路徑，無法建立新 session', 6000); return }
+
+    var overlay = el('div', 'adk-newdlg-bg')
+    var box = el('div', 'adk-newdlg')
+    box.setAttribute('role', 'dialog')
+    box.appendChild(el('h3', '', '在 ' + r.name + ' 建立新 session'))
+    function row(label, node) {
+      var d = el('label', 'adk-newdlg-row')
+      d.appendChild(el('span', '', label))
+      d.appendChild(node)
+      box.appendChild(d)
+      return node
+    }
+    var pathSel = row('專案路徑', el('select'))
+    paths.forEach(function (p) { var o = el('option', '', p); o.value = p; pathSel.appendChild(o) })
+    var titleIn = row('標題（選填，預設用資料夾名稱）', el('input'))
+    titleIn.type = 'text'; titleIn.maxLength = 100
+    var toolSel = row('工具', el('select'))
+    function setTools(list, def) {
+      toolSel.replaceChildren()
+      list.forEach(function (t) { var o = el('option', '', t); o.value = t; if (t === def) o.selected = true; toolSel.appendChild(o) })
+    }
+    setTools(['claude', 'codex'], 'claude')
+    toolSel.disabled = true
+    fetch('/__adk/remote/capabilities?remote=' + encodeURIComponent(r.name), { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (res) { return res.json() })
+      .then(function (d) {
+        if (newDlg !== overlay) return                                    // closed (or replaced) while waiting
+        if (d && d.ok && d.tools && d.tools.length) setTools(d.tools, d.default && d.tools.indexOf(d.default) >= 0 ? d.default : d.tools[0])
+        else throw new Error('no tools')
+      })
+      .catch(function () {
+        if (newDlg === overlay) msg.textContent = '無法取得 ' + r.name + ' 的工具清單，先列出 claude / codex，工具不存在時建立會失敗'
+      })
+      .then(function () { if (newDlg === overlay) toolSel.disabled = false })
+    var groupIn = row('群組（選填，預設沿用路徑所屬群組）', el('input'))
+    groupIn.type = 'text'; groupIn.maxLength = 200
+    var startBox = el('input'); startBox.type = 'checkbox'; startBox.checked = true
+    var startRow = el('label', 'adk-newdlg-check')
+    startRow.appendChild(startBox); startRow.appendChild(el('span', '', '建立後立刻啟動並打開'))
+    box.appendChild(startRow)
+    var msg = el('div', 'adk-newdlg-msg')
+    box.appendChild(msg)
+    var btns = el('div', 'adk-newdlg-btns')
+    var cancel = el('button', 'adk-rv-btn', '取消'); cancel.type = 'button'
+    var ok = el('button', 'adk-rv-btn adk-newdlg-ok', '建立'); ok.type = 'button'
+    btns.appendChild(cancel); btns.appendChild(ok)
+    box.appendChild(btns)
+    overlay.appendChild(box)
+    document.body.appendChild(overlay)
+    newDlg = overlay
+    pathSel.focus()
+
+    cancel.addEventListener('click', closeNewDlg)
+    overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) closeNewDlg() })
+    overlay.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeNewDlg() }
+      else if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type === 'text' && !e.isComposing) { e.preventDefault(); ok.click() }
+    })
+    ok.addEventListener('click', function () {
+      if (ok.disabled) return
+      ok.disabled = true; cancel.disabled = true
+      msg.className = 'adk-newdlg-msg'; msg.textContent = '建立中…'
+      var wantStart = startBox.checked
+      fetch('/__adk/remote/create', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remote: r.name, path: pathSel.value, title: titleIn.value, tool: toolSel.value, group: groupIn.value, start: wantStart })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      }).then(function (d) {
+        if (!d.ok) throw new Error(d.message || '建立失敗')
+        closeNewDlg()
+        if (d.warn) toast(r.name + '：' + d.warn, 8000)                  // created, but it did not start
+        else toast(r.name + '：已建立 session', 4000)
+        loadRemotes()
+        if (wantStart && d.started) setTimeout(function () { openRemote(r.name, d.id) }, 1500)
+      }).catch(function (e) {
+        ok.disabled = false; cancel.disabled = false
+        msg.className = 'adk-newdlg-msg err'; msg.textContent = String(e && e.message || e)
+      })
+    })
+  }
   function titleOf(r, id) {
     var ss = liveSessions(r)
     for (var i = 0; i < ss.length; i++) if (ss[i].id === id) return ss[i].title || id
@@ -601,6 +692,13 @@
         extra.appendChild(info)
         if (waiting) extra.appendChild(el('span', 'adk-rwait', '◐ ' + waiting))
         var all = liveSessions(r)
+        if (r.online) {
+          var nb = el('button', 'adk-rrestart adk-rnew', '＋ New')
+          nb.type = 'button'
+          nb.title = '在 ' + r.name + ' 上建立新 session（路徑從現有 session 選）'
+          nb.addEventListener('click', function (e) { e.stopPropagation(); newRemoteSession(r) })
+          extra.appendChild(nb)
+        }
         if (r.online && all.length) {
           var rb = el('button', 'adk-rrestart' + (restarting[r.name] ? ' busy' : ''), restarting[r.name] ? '重啟中…' : '↻ 全部重啟')
           rb.type = 'button'

@@ -636,3 +636,26 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 /* A stopped session is a square (the same ■ the status filter uses), so it can't be mistaken for the round idle dot. */
 .sess .dot.stopped, .sr .dot.stopped, .group-stats .gs-row .dot.stopped, .child-row .d.stopped,
 .work-head .status-chip.stopped .d, .adk-remote-view .status-chip.stopped .d { border-radius: 1px; }
+
+/* "＋ New" on a remote server: a small dialog */
+.adk-remotes .adk-rnew { margin-left: auto; }
+.adk-remotes .adk-rnew + .adk-rrestart { margin-left: 0; }
+.adk-newdlg-bg { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; background: rgba(0,0,0,.45); }
+.adk-newdlg {
+  width: min(460px, calc(100vw - 32px)); padding: 16px 18px; border: 1px solid var(--border, #444); border-radius: 8px;
+  background: var(--panel, #222); color: var(--text, #ccc); box-shadow: 0 10px 40px rgba(0,0,0,.5);
+}
+.adk-newdlg h3 { margin: 0 0 12px; font-size: 14px; color: var(--text-hi, #fff); }
+.adk-newdlg-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--muted, #999); }
+.adk-newdlg-row select, .adk-newdlg-row input[type="text"] {
+  padding: 6px 8px; border: 1px solid var(--border, #444); border-radius: 4px; background: var(--bg, #181818);
+  color: var(--text, #ccc); font: inherit; font-size: 13px;
+}
+.adk-newdlg-row select:focus, .adk-newdlg-row input:focus { outline: 1px solid var(--accent, #7aa2f7); }
+.adk-newdlg-check { display: flex; gap: 8px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
+.adk-newdlg-msg { min-height: 18px; font-size: 12px; color: var(--muted, #999); }
+.adk-newdlg-msg.err { color: var(--adk-red, #f7768e); }
+.adk-newdlg-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.adk-newdlg-btns .adk-rv-btn { padding: 4px 14px; border: 1px solid var(--border, #444); border-radius: 4px; background: var(--panel, #222); color: var(--text, #ccc); cursor: pointer; }
+.adk-newdlg-btns .adk-rv-btn:disabled { opacity: .5; cursor: default; }
+.adk-newdlg-btns .adk-newdlg-ok { border-color: var(--accent, #7aa2f7); color: var(--text-hi, #fff); }
