@@ -26,6 +26,14 @@
 
 ---
 
+## v1.8.0（2026-12-02）
+
+新功能：
+
+- **停用 Ctrl+Z**：終端機（本機與遠端）按 Ctrl+Z 會讓 Claude Code 被丟到背景（「Run `fg`」），在網頁終端機裡很難救回來。現在預設攔下這個按鍵並提示一次；可在「Aa 外觀」→「終端機」關閉。
+- **Ctrl+V 貼上不再慢半秒**：瀏覽器終端機會把 Ctrl+V 當成控制字元（0x16）送給程式，Claude Code 收到後會自己去讀系統剪貼簿，在 WSL 要花約 0.6 秒才顯示；原生終端機（Windows Terminal、TUI）則是直接貼上文字，所以不慢。現在 Desktop 的終端機（本機與遠端）攔下 Ctrl+V，改走瀏覽器貼上、以括號貼上一次送入文字（約 15 毫秒）。剪貼簿裡沒有文字、只有圖片或檔案時，仍會把 Ctrl+V 交給程式，Claude Code 的圖片貼上照常可用。可在「Aa 外觀」→「終端機」關閉，關閉後恢復原本行為。
+- **對話紀錄（本機 session）**：終端機只留得住最近一萬行，更早的內容回翻不到；但 Claude 自己存了完整的對話。在 Terminal / Chat / 並排旁新增「**紀錄**」按鈕，直接在視窗內顯示（也可以用 `Alt+K` 指令面板 →「對話紀錄」開成獨立視窗，左邊多一欄 session 清單），不動原本的對話介面：第一層依**日期**分組、每次提問一張卡片（你的提問、Claude 最後回覆的摘要、動了哪些檔案、用了幾次工具、花多久），點開才載入完整內容，上面先是「結果」（最後說的話＋最長的那一段），邊做邊講的說明和工具呼叫收在「過程」裡；上方可在這個 session 內搜尋，結果同樣按日期排列並標出符合的字。唯讀，資料來自 agent-deck 回報的 Claude 對話檔，只讀 `~/.claude/projects/` 底下的 `.jsonl`；背景工作完成的自動通知併入原本那一輪，不算成你的提問。目前只支援本機的 Claude session。
+
 ## v1.7.0（2026-11-30）
 
 新功能：
@@ -33,10 +41,7 @@
 - **REMOTES 的「↻ 全部重啟」**：每台 server 的標題列多一個按鈕，確認後對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（一次最多 3 個同時進行）。適合 server 重開機、tmux session 都消失之後一次救回來。進度會用通知顯示，失敗的 session 會列出原因，結束後清單自動更新。
 - **遠端 session 的 Stop / Restart / Fork / Start 按鈕**：滑鼠移到 REMOTES 裡的 session 列，會出現和本機 session 一樣的小按鈕；打開 session 後，上方標題列也有。對應 `agent-deck remote <server> session start|stop|restart|fork`。操作方式和本機一致：不另外確認，Fork 命名為「原名稱-fork」。
 - **idle 的 session 現在可以 Stop**：agent-deck 原本只有 running／waiting 才顯示 Stop，idle（程序其實還活著）卻顯示 Start。本機與遠端的 idle session 現在都顯示 Stop，只有 stopped／error 才顯示 Start。
-- **停用 Ctrl+Z**：終端機（本機與遠端）按 Ctrl+Z 會讓 Claude Code 被丟到背景（「Run `fg`」），在網頁終端機裡很難救回來。現在預設攔下這個按鍵並提示一次；可在「Aa 外觀」→「終端機」關閉。
-- **Ctrl+V 貼上不再慢半秒**：瀏覽器終端機會把 Ctrl+V 當成控制字元（0x16）送給程式，Claude Code 收到後會自己去讀系統剪貼簿，在 WSL 要花約 0.6 秒才顯示；原生終端機（Windows Terminal、TUI）則是直接貼上文字，所以不慢。現在 Desktop 的終端機（本機與遠端）攔下 Ctrl+V，改走瀏覽器貼上、以括號貼上一次送入文字（約 15 毫秒）。剪貼簿裡沒有文字、只有圖片或檔案時，仍會把 Ctrl+V 交給程式，Claude Code 的圖片貼上照常可用。可在「Aa 外觀」→「終端機」關閉，關閉後恢復原本行為。
 - **遠端 session 看過之後不再一直閃黃燈**：agent-deck 只有自己的 TUI 會把「看過的 waiting」記成 idle，`remote attach` 和 CLI 都不會，所以遠端 session 回完話就永遠停在閃爍的 waiting。現在 Desktop 會記住「這個視窗顯示過、當下是 waiting」的遠端 session，把它畫成 idle（灰色圓點），直到它又開始執行（離開 waiting）或活動時間改變才變回 waiting。視窗最小化或在背景時不算「看過」。只改顯示：不寫入遠端，也不影響 agent-deck 自己的狀態；記錄存在這個視窗的瀏覽器設定檔，30 天後自動清除。
-- **對話紀錄（本機 session）**：終端機只留得住最近一萬行，更早的內容回翻不到；但 Claude 自己存了完整的對話。在 Terminal / Chat / 並排旁新增「**紀錄**」按鈕，直接在視窗內顯示（也可以用 `Alt+K` 指令面板 →「對話紀錄」開成獨立視窗，左邊多一欄 session 清單），不動原本的對話介面：第一層依**日期**分組、每次提問一張卡片（你的提問、Claude 最後回覆的摘要、動了哪些檔案、用了幾次工具、花多久），點開才載入完整內容，上面先是「結果」（最後說的話＋最長的那一段），邊做邊講的說明和工具呼叫收在「過程」裡；上方可在這個 session 內搜尋，結果同樣按日期排列並標出符合的字。唯讀，資料來自 agent-deck 回報的 Claude 對話檔，只讀 `~/.claude/projects/` 底下的 `.jsonl`；背景工作完成的自動通知併入原本那一輪，不算成你的提問。目前只支援本機的 Claude session。
 - **在遠端 server 建立新 session（＋ New）**：REMOTES 每台 server 的標題列多一個「＋ New」，跳出小表單：專案路徑（只能從那台 server 現有 session 用過的路徑中選，沒有現有 session 會直接提示無法建立）、標題、工具（選項來自那台 server 自己的 agent-deck）、群組，以及「建立後立刻啟動並打開」。對應 `agent-deck remote <server> add <路徑> -c <工具> -json`，建立完可接著 `session start`。不支援 worktree（agent-deck 遠端不支援）。
 - **stopped 的圓點改成方形（■）**：原本和 idle 的圓點顏色太接近，不容易分辨；方形和狀態篩選用的 ■ 一致。
 
