@@ -1008,6 +1008,16 @@
     var host = (term && term.element) || fallbackHost
     if (!host || host.__adkFastPaste) return
     host.__adkFastPaste = true
+    var zToast = 0
+    host.addEventListener('keydown', function (e) {   // Ctrl+Z would suspend Claude Code ("Run fg"), which a browser terminal cannot recover
+      if (e.isComposing || !e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key !== 'z') return
+      if (AP && AP.load().blockSuspend === false) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (e.repeat || Date.now() - zToast < 4000) return
+      zToast = Date.now()
+      toast('Ctrl+Z 已停用：它會把 Claude Code 丟到背景暫停。要還原輸入請用 Ctrl+_（可在 Aa 外觀 → 終端機重新開啟）')
+    }, true)
     var armed = 0                           // when Ctrl+V was last pressed: only that paste may fall back to a raw Ctrl+V
     host.addEventListener('keydown', function (e) {
       if (e.isComposing || !e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key !== 'v') return
@@ -2696,7 +2706,15 @@
     fpCb.addEventListener('change', function () { apSet('fastPaste', fpCb.checked, true) })
     fpLab.appendChild(fpCb)
     fpLab.appendChild(document.createTextNode(' Ctrl+V 直接貼上文字（較快）'))
-    body.appendChild(apRow('終端機', fpLab, '關閉時，Ctrl+V 會原封不動送給 Claude Code，由它自己讀剪貼簿（在 WSL 約慢半秒，但可貼圖片）。開啟時剪貼簿裡是圖片仍會交給它處理。'))
+    var bzLab = el('label', 'adk-ap-check')
+    var bzCb = el('input')
+    bzCb.type = 'checkbox'
+    bzCb.checked = o.blockSuspend
+    bzCb.addEventListener('change', function () { apSet('blockSuspend', bzCb.checked, true) })
+    bzLab.appendChild(bzCb)
+    bzLab.appendChild(document.createTextNode(' 停用 Ctrl+Z（避免 Claude Code 被暫停）'))
+    body.appendChild(apRow('終端機', bzLab, '在終端機按 Ctrl+Z 會讓 Claude Code 暫停並退回 shell（出現「Run fg」），網頁終端機很難救回來。開啟時 Desktop 直接吃掉這個按鍵，不會送給程式。vim 等需要 Ctrl+Z 的程式請關閉。'))
+    body.appendChild(apRow('', fpLab, '關閉時，Ctrl+V 會原封不動送給 Claude Code，由它自己讀剪貼簿（在 WSL 約慢半秒，但可貼圖片）。開啟時剪貼簿裡是圖片仍會交給它處理。'))
     body.appendChild(apSection('其他'))
     var tips = el('div', 'adk-ap-tips')
     tips.innerHTML = '整體縮放（整個視窗放大縮小）：<kbd>Ctrl</kbd> + 滑鼠滾輪，或 <kbd>Ctrl</kbd>+<kbd>+</kbd>／<kbd>Ctrl</kbd>+<kbd>−</kbd>／<kbd>Ctrl</kbd>+<kbd>0</kbd>，Edge 會記住。'
