@@ -91,6 +91,7 @@
   - **等寬字型**：終端機、程式碼和路徑用的字型，例如 Cascadia Mono、Consolas。終端機裡中英文混排時，推薦另外安裝「更紗黑體 Sarasa Mono TC」，中文字會剛好佔兩格，排版較整齊。
   - **終端機**：字體大小（9–28）、行高、配色（Tokyo Night、One Dark、Dracula、Windows Terminal 的 Campbell、Solarized、GitHub Light…）、游標形狀。本機和遠端的終端機都會套用，tmux 也會自動配合新的行列數。
   - **Chat／預覽文字**：Chat 檢視和成品面板裡文字的大小。
+  - **Ctrl+V 直接貼上文字**（預設開啟）：終端機裡按 Ctrl+V 會直接貼上剪貼簿的文字，約 15 毫秒。關閉的話，Ctrl+V 會原封不動送給 Claude Code，由它自己讀剪貼簿；在 WSL 裡那要多等約半秒，但可以貼圖片。開啟時如果剪貼簿裡是圖片，仍會交給它處理，所以圖片照樣貼得上。`Ctrl+Shift+V` 不受影響。
   - **整個視窗放大縮小**：用 Edge 本身的縮放，`Ctrl` + 滑鼠滾輪，或 `Ctrl` `+` / `Ctrl` `-` / `Ctrl` `0`，Edge 會記住。
   - agent-deck 本身的「密度」與「右側欄」設定，在面板底部有按鈕可以直接打開。
 

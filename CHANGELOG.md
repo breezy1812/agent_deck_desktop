@@ -33,6 +33,7 @@
 - **REMOTES 的「↻ 全部重啟」**：每台 server 的標題列多一個按鈕，確認後對那台 server 上所有 session 執行 `agent-deck remote <server> session restart <id>`（一次最多 3 個同時進行）。適合 server 重開機、tmux session 都消失之後一次救回來。進度會用通知顯示，失敗的 session 會列出原因，結束後清單自動更新。
 - **遠端 session 的 Stop / Restart / Fork / Start 按鈕**：滑鼠移到 REMOTES 裡的 session 列，會出現和本機 session 一樣的小按鈕；打開 session 後，上方標題列也有。對應 `agent-deck remote <server> session start|stop|restart|fork`。操作方式和本機一致：不另外確認，Fork 命名為「原名稱-fork」。
 - **idle 的 session 現在可以 Stop**：agent-deck 原本只有 running／waiting 才顯示 Stop，idle（程序其實還活著）卻顯示 Start。本機與遠端的 idle session 現在都顯示 Stop，只有 stopped／error 才顯示 Start。
+- **Ctrl+V 貼上不再慢半秒**：瀏覽器終端機會把 Ctrl+V 當成控制字元（0x16）送給程式，Claude Code 收到後會自己去讀系統剪貼簿，在 WSL 要花約 0.6 秒才顯示；原生終端機（Windows Terminal、TUI）則是直接貼上文字，所以不慢。現在 Desktop 的終端機（本機與遠端）攔下 Ctrl+V，改走瀏覽器貼上、以括號貼上一次送入文字（約 15 毫秒）。剪貼簿裡沒有文字、只有圖片或檔案時，仍會把 Ctrl+V 交給程式，Claude Code 的圖片貼上照常可用。可在「Aa 外觀」→「終端機」關閉，關閉後恢復原本行為。
 - **遠端 session 看過之後不再一直閃黃燈**：agent-deck 只有自己的 TUI 會把「看過的 waiting」記成 idle，`remote attach` 和 CLI 都不會，所以遠端 session 回完話就永遠停在閃爍的 waiting。現在 Desktop 會記住「這個視窗顯示過、當下是 waiting」的遠端 session，把它畫成 idle（灰色圓點），直到它又開始執行（離開 waiting）或活動時間改變才變回 waiting。視窗最小化或在背景時不算「看過」。只改顯示：不寫入遠端，也不影響 agent-deck 自己的狀態；記錄存在這個視窗的瀏覽器設定檔，30 天後自動清除。
 - **在遠端 server 建立新 session（＋ New）**：REMOTES 每台 server 的標題列多一個「＋ New」，跳出小表單：專案路徑（只能從那台 server 現有 session 用過的路徑中選，沒有現有 session 會直接提示無法建立）、標題、工具（選項來自那台 server 自己的 agent-deck）、群組，以及「建立後立刻啟動並打開」。對應 `agent-deck remote <server> add <路徑> -c <工具> -json`，建立完可接著 `session start`。不支援 worktree（agent-deck 遠端不支援）。
 - **stopped 的圓點改成方形（■）**：原本和 idle 的圓點顏色太接近，不容易分辨；方形和狀態篩選用的 ■ 一致。

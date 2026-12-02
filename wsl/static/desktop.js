@@ -940,7 +940,38 @@
   // Type in the remote terminal exactly like in agent-deck's own (local) one:
   //   Shift+Enter -> \n (Ctrl+J): a new line in Claude Code / Codex instead of sending the message
   //   copy on select, agent-deck's paste fix, and OSC 52 copies from the agent / tmux.
+  // Ctrl+V in a browser terminal reaches the program as a raw 0x16. Claude Code answers that by reading the system
+  // clipboard itself (to look for an image), which on WSL takes ~0.6 s before anything shows up; a native terminal
+  // (Windows Terminal) never sends it, it pastes the text as a bracketed paste. So: keep the key away from xterm, let
+  // the browser paste (agent-deck's own paste handler -> terminal.paste(text), ~15 ms). If the clipboard has no text
+  // but a file / image, send the 0x16 after all, so the program can still take the image. Setting: Aa 外觀.
+  function fastPasteOn() { return !AP || AP.load().fastPaste !== false }
+  function installFastPaste(term, fallbackHost) {
+    var host = (term && term.element) || fallbackHost
+    if (!host || host.__adkFastPaste) return
+    host.__adkFastPaste = true
+    var armed = 0                           // when Ctrl+V was last pressed: only that paste may fall back to a raw Ctrl+V
+    host.addEventListener('keydown', function (e) {
+      if (e.isComposing || !e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key !== 'v') return
+      if (!fastPasteOn()) return
+      armed = Date.now()
+      e.stopImmediatePropagation()          // not preventDefault: the browser still performs the paste
+    }, true)
+    host.addEventListener('paste', function (e) {
+      var fromCtrlV = Date.now() - armed < 1500       // not Ctrl+Shift+V, the context menu or Shift+Insert
+      armed = 0
+      var cd = e.clipboardData
+      if (!fromCtrlV || !cd || !fastPasteOn() || cd.getData('text/plain')) return
+      var types = Array.prototype.slice.call(cd.types || [])
+      if (types.indexOf('Files') < 0 && !/image\//.test(types.join(' '))) return
+      e.preventDefault()
+      e.stopPropagation()                   // xterm's own paste would add an empty bracketed paste after it
+      try { term.input('\x16', true) } catch (err) { /* ignore */ }
+    }, true)
+  }
+
   function remoteTermKeys(term, frame) {
+    installFastPaste(term, frame)
     term.attachCustomKeyEventHandler(function (e) {
       if (e.type === 'keydown' && !e.isComposing && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
         termInput('\n')
@@ -1607,6 +1638,7 @@
     }
     pv.localTerms = pv.localTerms.filter(function (t) { return t.element && document.contains(t.element) }).concat([term])
     pvInstallLinks(term, ctxFn)
+    installFastPaste(term, null)
     if (typeof apApplyTerm === 'function') apApplyTerm(term, false)
     if (typeof tbHookTerm === 'function') tbHookTerm(term)
     var h = term.options && term.options.linkHandler
@@ -2599,6 +2631,14 @@
     usLab.appendChild(usCb)
     usLab.appendChild(document.createTextNode(' 顯示 Claude／Codex 訂閱用量'))
     body.appendChild(apRow('狀態列', usLab))
+    var fpLab = el('label', 'adk-ap-check')
+    var fpCb = el('input')
+    fpCb.type = 'checkbox'
+    fpCb.checked = o.fastPaste
+    fpCb.addEventListener('change', function () { apSet('fastPaste', fpCb.checked, true) })
+    fpLab.appendChild(fpCb)
+    fpLab.appendChild(document.createTextNode(' Ctrl+V 直接貼上文字（較快）'))
+    body.appendChild(apRow('終端機', fpLab, '關閉時，Ctrl+V 會原封不動送給 Claude Code，由它自己讀剪貼簿（在 WSL 約慢半秒，但可貼圖片）。開啟時剪貼簿裡是圖片仍會交給它處理。'))
     body.appendChild(apSection('其他'))
     var tips = el('div', 'adk-ap-tips')
     tips.innerHTML = '整體縮放（整個視窗放大縮小）：<kbd>Ctrl</kbd> + 滑鼠滾輪，或 <kbd>Ctrl</kbd>+<kbd>+</kbd>／<kbd>Ctrl</kbd>+<kbd>−</kbd>／<kbd>Ctrl</kbd>+<kbd>0</kbd>，Edge 會記住。'

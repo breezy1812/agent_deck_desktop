@@ -22,6 +22,7 @@
     termCursor: 'block',  // block | bar | underline
     hiddenTabs: ['conductor', 'watchers'],   // agent-deck top tabs to hide (web placeholders by default)
     showUsage: true,      // Claude / Codex quota in the status bar
+    fastPaste: true,      // Ctrl+V in a terminal pastes the clipboard text (not a raw Ctrl+V for the program to handle)
   }
   var TABS = [
     ['command-center', 'Command Center'], ['fleet', 'Fleet'], ['mcp', 'MCPs'], ['skills', 'Skills'],
@@ -86,6 +87,7 @@
     if (o.termTheme && !find(TERM_THEMES, o.termTheme)) o.termTheme = ''
     o.hiddenTabs = Array.isArray(o.hiddenTabs) ? o.hiddenTabs.filter(function (t) { return !!find(TABS, t) }) : DEFAULTS.hiddenTabs.slice()
     o.showUsage = o.showUsage !== false
+    o.fastPaste = o.fastPaste !== false
     o.uiFontCustom = cleanFont(o.uiFontCustom)
     o.monoFontCustom = cleanFont(o.monoFontCustom)
     return o
