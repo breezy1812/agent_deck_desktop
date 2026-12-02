@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>對話紀錄</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #e2e5ea; --text: #1d2330; --mute: #6a7385; --accent: #2f6fed;
+  --accent-bg: #e8f0fe; --chip: #eef0f4; --hit: #ffe58a; --err: #c0392b; --code: #f1f3f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171c; --panel: #1b1f26; --line: #2b313b; --text: #e3e7ee; --mute: #8b94a6; --accent: #6ea0ff;
+    --accent-bg: #223052; --chip: #262c36; --hit: #6b5a12; --err: #ff7b6b; --code: #12151a; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.55 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif; display: flex; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.side { width: 270px; flex: none; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+.side h1 { font-size: 15px; margin: 0; padding: 14px 14px 8px; }
+.side input { margin: 0 12px 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
+.slist { overflow: auto; flex: 1; padding: 0 6px 10px; }
+.srow { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 7px 8px; border-radius: 7px; }
+.srow:hover { background: var(--chip); }
+.srow.on { background: var(--accent-bg); }
+.srow b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.srow small { color: var(--mute); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.srow.dim { opacity: .55; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.bar { display: flex; gap: 10px; align-items: center; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.bar .ttl { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 38%; }
+.bar .sub { color: var(--mute); font-size: 12px; white-space: nowrap; }
+.bar input { flex: 1; min-width: 120px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.bar button { border: 1px solid var(--line); background: var(--panel); border-radius: 7px; padding: 5px 10px; }
+.scroll { overflow: auto; flex: 1; padding: 6px 18px 40px; }
+.day { margin-top: 14px; }
+.dayh { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 6px 2px; display: flex; align-items: center; gap: 8px;
+  border: 0; width: 100%; text-align: left; font-weight: 600; }
+.dayh .car { color: var(--mute); width: 14px; display: inline-block; }
+.dayh .cnt { color: var(--mute); font-weight: 400; font-size: 12px; }
+.turn { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin: 6px 0; overflow: hidden; }
+.thead { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 9px 12px; }
+.thead:hover { background: color-mix(in srgb, var(--accent-bg) 45%, transparent); }
+.t1 { display: flex; gap: 10px; align-items: baseline; }
+.tm { color: var(--mute); font-size: 12px; font-variant-numeric: tabular-nums; flex: none; width: 42px; }
+.q { font-weight: 600; flex: 1; min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.a { margin: 3px 0 0 52px; color: var(--mute); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.chips { margin: 5px 0 0 52px; display: flex; flex-wrap: wrap; gap: 5px; }
+.chip { background: var(--chip); color: var(--mute); border-radius: 999px; padding: 0 8px; font-size: 12px; }
+.chip.warn { color: var(--err); }
+.snip { margin: 3px 0 0 52px; font-size: 13px; overflow-wrap: anywhere; }
+mark { background: var(--hit); color: inherit; border-radius: 3px; padding: 0 1px; }
+.body { border-top: 1px solid var(--line); padding: 10px 14px 14px; }
+.msg { margin: 8px 0; }
+.who { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+.who.me { color: var(--text); }
+.txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; overflow: auto; margin: 6px 0; white-space: pre; font: 12.5px/1.5 Consolas, "Cascadia Mono", monospace; }
+details.proc { margin: 10px 0 2px; border-top: 1px dashed var(--line); padding-top: 6px; }
+details.proc > summary { cursor: pointer; color: var(--mute); font-size: 12.5px; }
+details.proc > .procb { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--line); }
+details.tool { margin: 4px 0; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
+details.tool > summary { cursor: pointer; padding: 4px 9px; font-size: 12.5px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+details.tool > summary b { color: var(--text); margin-right: 6px; }
+details.tool .in { padding: 0 9px 8px; }
+.empty, .note { color: var(--mute); padding: 40px 10px; text-align: center; }
+.note.err { color: var(--err); }
+.mini { color: var(--mute); font-size: 12px; margin: 2px 0; }
+@media (max-width: 760px) { .side { display: none; } .a, .chips, .snip { margin-left: 0; } }
+</style>
+</head>
+<body>
+<aside class="side">
+  <h1>對話紀錄</h1>
+  <input id="sq" type="search" placeholder="找 session…" autocomplete="off">
+  <div class="slist" id="slist"></div>
+</aside>
+<main class="main">
+  <div class="bar">
+    <div class="ttl" id="ttl">選一個 session</div>
+    <div class="sub" id="sub"></div>
+    <input id="q" type="search" placeholder="在這個 session 裡找討論（/）" autocomplete="off" disabled>
+    <button id="fold" title="全部展開／收合日期" disabled>日期</button>
+  </div>
+  <div class="scroll" id="scroll"><div class="empty">從左邊選一個 session。這裡讀的是 Claude 存下來的完整對話，不受終端機捲動行數限制。</div></div>
+</main>
+<script>
+(function () {
+  'use strict'
+  var $ = function (id) { return document.getElementById(id) }
+  var sessions = [], cur = null, turns = [], collapsed = {}, opened = {}, query = '', searchHits = null, tmr = 0
+  var seq = 0, sseq = 0      // which session load / which search is the current one (answers to older ones are dropped)
+  var DOW = ['日', '一', '二', '三', '四', '五', '六']
+
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e }
+  function get(path) {
+    return fetch(path, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+      return r.json().catch(function () { return { ok: false, error: 'http ' + r.status } }).then(function (j) { j.status = r.status; return j })
+    })
+  }
+  function pad(n) { return (n < 10 ? '0' : '') + n }
+  function dayKey(ts) { var d = new Date(ts); return isNaN(d) ? '?' : d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) }
+  function dayLabel(key) {
+    var p = key.split('-'); if (p.length < 3) return key
+    var d = new Date(+p[0], +p[1] - 1, +p[2]), today = dayKey(Date.now()), y = dayKey(Date.now() - 864e5)
+    return key + '（週' + DOW[d.getDay()] + '）' + (key === today ? ' · 今天' : key === y ? ' · 昨天' : '')
+  }
+  function hm(ts) { var d = new Date(ts); return isNaN(d) ? '' : pad(d.getHours()) + ':' + pad(d.getMinutes()) }
+  function dur(a, b) {
+    var s = Math.round((new Date(b) - new Date(a)) / 1000)
+    if (!(s > 20)) return ''
+    return s < 90 ? s + ' 秒' : s < 5400 ? Math.round(s / 60) + ' 分' : (s / 3600).toFixed(1) + ' 小時'
+  }
+  function mark(parent, text, q) {
+    if (!q) { parent.appendChild(document.createTextNode(text)); return }
+    var low = text.toLowerCase(), n = q.toLowerCase(), i = 0, j
+    while ((j = low.indexOf(n, i)) >= 0) {
+      if (j > i) parent.appendChild(document.createTextNode(text.slice(i, j)))
+      parent.appendChild(el('mark', null, text.slice(j, j + n.length)))
+      i = j + n.length
+    }
+    if (i < text.length) parent.appendChild(document.createTextNode(text.slice(i)))
+  }
+  // text with ``` fences -> paragraphs and <pre> blocks (everything through textContent)
+  function richText(parent, text, q) {
+    var parts = String(text).split(/```[^\n]*\n?/)
+    parts.forEach(function (p, i) {
+      if (!p.replace(/\s+/g, '')) return
+      if (i % 2) { var pre = el('pre'); mark(pre, p.replace(/\n$/, ''), q); parent.appendChild(pre) }
+      else { var d = el('div', 'txt'); mark(d, p.replace(/^\n+|\n+$/g, ''), q); parent.appendChild(d) }
+    })
+  }
+
+  // ---- sessions
+  function renderSessions() {
+    var box = $('slist'), f = $('sq').value.trim().toLowerCase()
+    box.textContent = ''
+    var rows = sessions.filter(function (s) { return !f || (s.title + ' ' + s.path).toLowerCase().indexOf(f) >= 0 })
+    rows.sort(function (a, b) { return (b.ok - a.ok) || String(b.last).localeCompare(String(a.last)) })
+    if (!rows.length) box.appendChild(el('div', 'empty', f ? '沒有符合的 session' : '沒有 session'))
+    rows.forEach(function (s) {
+      var b = el('button', 'srow' + (cur && cur.id === s.id ? ' on' : '') + (s.ok ? '' : ' dim'))
+      b.type = 'button'
+      b.appendChild(el('b', null, s.title || s.id))
+      b.appendChild(el('small', null, s.ok ? (s.path || '') : '（沒有 Claude 對話檔）'))
+      b.addEventListener('click', function () { if (s.ok) choose(s) })
+      box.appendChild(b)
+    })
+  }
+  function choose(s) {
+    cur = s; query = ''; searchHits = null; opened = {}; collapsed = {}; turns = []; sseq++
+    $('q').value = ''; $('q').disabled = true; $('fold').disabled = true
+    $('ttl').textContent = s.title || s.id; $('sub').textContent = '讀取中…'
+    try { history.replaceState(null, '', '?id=' + encodeURIComponent(s.id)) } catch (e) { /* ignore */ }
+    renderSessions()
+    var my = ++seq
+    $('scroll').textContent = ''
+    $('scroll').appendChild(el('div', 'empty', '讀取對話中…（很長的對話第一次要等幾秒）'))
+    get('/__adk/chat/turns?id=' + encodeURIComponent(s.id)).then(function (j) {
+      if (my !== seq) return
+      if (!j.ok) { fail(j.status === 401 ? '登入已過期，請回到主視窗重新整理後再開。' : '讀不到這個 session 的對話：' + (j.error || '')); return }
+      turns = j.turns
+      $('q').disabled = false; $('fold').disabled = false
+      $('sub').textContent = turns.length + ' 次提問'
+      var keys = []
+      turns.forEach(function (t) { var k = dayKey(t.ts); if (keys.indexOf(k) < 0) keys.push(k) })
+      keys.forEach(function (k, i) { collapsed[k] = i < keys.length - 2 })   // the last two days open
+      render()
+      var sc = $('scroll'); sc.scrollTop = sc.scrollHeight
+    }, function () { if (my === seq) fail('連不到背景程式。') })
+  }
+  function fail(msg) { $('scroll').textContent = ''; $('scroll').appendChild(el('div', 'note err', msg)); $('sub').textContent = '' }
+
+  // ---- list of turns, grouped by day
+  function render() {
+    var box = $('scroll'), keep = box.scrollTop
+    var list = searchHits || turns, byDay = {}, order = []
+    box.textContent = ''
+    if (!list.length) { box.appendChild(el('div', 'empty', searchHits ? '這個 session 裡沒有符合「' + query + '」的內容' : '這個 session 還沒有對話')); return }
+    list.forEach(function (t) { var k = dayKey(t.ts); if (!byDay[k]) { byDay[k] = []; order.push(k) } byDay[k].push(t) })
+    if (searchHits) order.reverse()
+    order.forEach(function (k) {
+      var day = el('div', 'day'), shut = !searchHits && collapsed[k]
+      var h = el('button', 'dayh'); h.type = 'button'
+      h.appendChild(el('span', 'car', shut ? '▸' : '▾')); h.appendChild(document.createTextNode(dayLabel(k)))
+      h.appendChild(el('span', 'cnt', byDay[k].length + (searchHits ? ' 則符合' : ' 次提問')))
+      h.addEventListener('click', function () { if (!searchHits) { collapsed[k] = !collapsed[k]; render() } })
+      day.appendChild(h)
+      if (!shut) (searchHits ? byDay[k].slice().reverse() : byDay[k]).forEach(function (t) { day.appendChild(turnCard(t)) })
+      box.appendChild(day)
+    })
+    box.scrollTop = keep
+  }
+  function turnCard(t) {
+    var card = el('div', 'turn'), head = el('button', 'thead'); head.type = 'button'
+    var t1 = el('div', 't1')
+    t1.appendChild(el('span', 'tm', hm(t.ts)))
+    var q = el('span', 'q'); if (t.compact) q.textContent = '（對話壓縮：之前的內容被摘要取代）'; else mark(q, t.q, searchHits ? query : ''); t1.appendChild(q)
+    head.appendChild(t1)
+    if (searchHits && t.snip) { var sn = el('div', 'snip'); sn.appendChild(el('span', 'chip', t.who)); sn.appendChild(document.createTextNode(' ')); mark(sn, t.snip, query); head.appendChild(sn) }
+    else if (t.a) head.appendChild(el('div', 'a', t.a))
+    var chips = el('div', 'chips')
+    if (t.tools) chips.appendChild(el('span', 'chip', t.tools + ' 次工具'))
+    t.files.forEach(function (f) { chips.appendChild(el('span', 'chip', '✎ ' + f)) })
+    var d = dur(t.ts, t.end); if (d) chips.appendChild(el('span', 'chip', d))
+    if (t.interrupted) chips.appendChild(el('span', 'chip warn', '被中斷'))
+    if (searchHits && t.count > 1) chips.appendChild(el('span', 'chip', '共 ' + t.count + ' 處'))
+    if (chips.firstChild) head.appendChild(chips)
+    card.appendChild(head)
+    var slot = el('div'); card.appendChild(slot)
+    if (opened[t.n]) fillBody(slot, t)
+    head.addEventListener('click', function () {
+      if (opened[t.n]) { delete opened[t.n]; slot.textContent = '' } else { opened[t.n] = true; fillBody(slot, t) }
+    })
+    return card
+  }
+
+  // ---- second layer: the whole turn
+  function fillBody(slot, t) {
+    slot.textContent = ''
+    var b = el('div', 'body'); b.appendChild(el('div', 'mini', '讀取中…')); slot.appendChild(b)
+    var id = cur.id
+    get('/__adk/chat/turn?id=' + encodeURIComponent(id) + '&n=' + t.n).then(function (j) {
+      if (!cur || cur.id !== id || !opened[t.n]) return
+      b.textContent = ''
+      if (!j.ok) { b.appendChild(el('div', 'note err', '讀取失敗：' + (j.error || ''))); return }
+      var hl = searchHits ? query : ''
+      var me = el('div', 'msg'); me.appendChild(el('div', 'who me', '你')); richText(me, j.text, hl); b.appendChild(me)
+      // the answer first (what Claude said at the end, plus the longest piece); the working goes in a folded part
+      var isRes = {}, proc = []
+      ;(j.result || []).forEach(function (i) { isRes[i] = true })
+      j.items.forEach(function (it, i) {
+        if (isRes[i]) {
+          var m = el('div', 'msg'); m.appendChild(el('div', 'who', 'Claude')); richText(m, it.t, hl); b.appendChild(m)
+        } else proc.push(it)
+      })
+      if (!(j.result || []).length && !proc.length) b.appendChild(el('div', 'mini', 'Claude 沒有文字回覆'))
+      if (proc.length) {
+        var tools = proc.filter(function (x) { return x.k === 'tool' }).length, says = proc.filter(function (x) { return x.k === 'text' }).length
+        var pd = el('details', 'proc'), ps = el('summary', null, '過程：' + (tools ? tools + ' 次工具' : '') + (tools && says ? '、' : '') + (says ? says + ' 則說明' : ''))
+        pd.appendChild(ps)
+        var pb = el('div', 'procb')
+        var low = hl.toLowerCase()
+        proc.forEach(function (it) {
+          if (it.k === 'text') {
+            var m = el('div', 'msg'); m.appendChild(el('div', 'who', 'Claude（說明）')); richText(m, it.t, hl); pb.appendChild(m)
+            if (low && it.t.toLowerCase().indexOf(low) >= 0) pd.open = true
+          } else if (it.k === 'note') {
+            pb.appendChild(el('div', 'mini', '🔔 ' + it.t))
+          } else {
+            var d = el('details', 'tool'), s = el('summary')
+            s.appendChild(el('b', null, it.name)); s.appendChild(document.createTextNode(it.sum || ''))
+            d.appendChild(s)
+            var inn = el('div', 'in')
+            var p1 = el('pre'); p1.textContent = it.inp; inn.appendChild(p1)
+            if (it.res != null) { var p2 = el('pre'); p2.textContent = (it.err ? '[錯誤]\n' : '') + it.res; inn.appendChild(p2) }
+            d.appendChild(inn); pb.appendChild(d)
+          }
+        })
+        pd.appendChild(pb); b.appendChild(pd)
+      }
+      if (t.interrupted) b.appendChild(el('div', 'mini', '— 這一輪被中斷 —'))
+    }, function () { b.textContent = ''; b.appendChild(el('div', 'note err', '連不到背景程式。')) })
+  }
+
+  // ---- search inside the session
+  function runSearch() {
+    var q = $('q').value.trim()
+    if (!cur) return
+    if (!q) { sseq++; query = ''; searchHits = null; $('sub').textContent = turns.length + ' 次提問'; render(); return }
+    var my = ++sseq, id = cur.id
+    get('/__adk/chat/search?id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q)).then(function (j) {
+      if (my !== sseq || !cur || cur.id !== id) return
+      if (!j.ok) { fail('搜尋失敗：' + (j.error || '')); return }
+      query = q; searchHits = j.hits
+      $('sub').textContent = j.hits.length + ' 則符合'
+      render(); $('scroll').scrollTop = 0
+    })
+  }
+  $('q').addEventListener('input', function () { clearTimeout(tmr); tmr = setTimeout(runSearch, 300) })
+  $('q').addEventListener('keydown', function (e) { if (e.key === 'Escape') { $('q').value = ''; runSearch(); $('q').blur() } })
+  $('sq').addEventListener('input', renderSessions)
+  $('fold').addEventListener('click', function () {
+    if (searchHits) return
+    var any = turns.some(function (t) { return collapsed[dayKey(t.ts)] })
+    turns.forEach(function (t) { collapsed[dayKey(t.ts)] = !any })
+    render()
+  })
+  document.addEventListener('keydown', function (e) {
+    if (e.key === '/' && document.activeElement.tagName !== 'INPUT' && !$('q').disabled) { e.preventDefault(); $('q').focus() }
+  })
+
+  get('/__adk/chat/sessions').then(function (j) {
+    if (!j.ok) { $('slist').appendChild(el('div', 'note err', j.status === 401 ? '請從 Agent Deck 的視窗開啟這一頁。' : '讀不到 session 清單')); return }
+    sessions = j.sessions
+    renderSessions()
+    var want = new URLSearchParams(location.search).get('id')
+    var s = sessions.filter(function (x) { return x.id === want && x.ok })[0]
+    if (s) choose(s)
+  }, function () { $('slist').appendChild(el('div', 'note err', '連不到背景程式')) })
+})()
+</script>
+</body>
+</html>

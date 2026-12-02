@@ -3567,7 +3567,14 @@
 
   // ------------------------------------------------------------------ Ctrl+K: Desktop rows in agent-deck's palette
   var pal = { q: null, rows: [], sel: 0 }
+  // Conversation history: a separate page (not the terminal) with every turn of this session, grouped by day
+  function chatOpen() {
+    if (remoteView) { toast('對話紀錄目前只支援本機的 session，遠端 session 請先切回本機的 session'); return }
+    var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    window.open('/__adk/chat' + (m ? '?id=' + encodeURIComponent(decodeURIComponent(m[1])) : ''), 'adk-chat')
+  }
   var PAL_CMDS = [
+    ['對話紀錄（這個 session 的每一次來回，依日期）', '', 'chat history conversation log transcript 對話 紀錄 歷史 日期 筆記', function () { chatOpen() }],
     ['在所有對話中搜尋…', 'Ctrl+Shift+F', 'search find conversation 搜尋 對話 recall', function () { srOpen() }, true],
     ['成品面板（這個 session 的檔案）', 'Alt+O', 'artifact files output 成品 檔案 預覽', function () { pvShowList(true) }],
     ['下一個等待回覆的 session', 'Alt+W', 'waiting next 等待 回覆', function () { nextWaiting() }],

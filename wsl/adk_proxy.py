@@ -55,6 +55,7 @@ import struct
 import sys
 import tempfile
 import termios
+import threading
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -1191,6 +1192,306 @@ async def handle_recall(req, reader, writer):
                 t.cancel()
 
 
+# ---------------------------------------------------------------- chat history
+# A read-only, notebook-style view of a local Claude session's transcript (the .jsonl Claude Code keeps).
+# The terminal only shows what is left in its scrollback; the transcript has every turn.
+CHAT_CAP = 20000          # characters of one message sent to the page
+CHAT_RES_CAP = 6000       # characters of one tool result
+CHAT_CACHE_MAX = 3
+CHAT_FRESH = 5.0          # a live session's file changes all the time: a parse this young is good enough
+CHAT_LINE_MAX = 64 << 20  # a single transcript line (a pasted image) bigger than this is skipped, not loaded
+CHAT_CACHE = {}           # real path -> (checked_at, mtime_ns, size, turns)
+CHAT_LOCK = threading.Lock()   # one parse at a time; a second request for the same file then finds it cached
+CHAT_LIST = {"t": 0.0, "rows": []}
+CHAT_ROOTS = []
+CHAT_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+CHAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def chat_roots():
+    if not CHAT_ROOTS:
+        roots = [os.path.join(os.path.expanduser("~"), ".claude", "projects")]
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            roots.append(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects"))
+        CHAT_ROOTS.extend(os.path.realpath(r) for r in roots)
+    return CHAT_ROOTS
+
+
+def chat_transcript(path):
+    """The real path of a Claude transcript, or None. Only ever a .jsonl under Claude's own projects folder."""
+    try:
+        real = os.path.realpath(str(path or ""))
+    except (OSError, ValueError):
+        return None
+    if not real.endswith(".jsonl") or not os.path.isfile(real):
+        return None
+    return real if any(real.startswith(r + os.sep) for r in chat_roots()) else None
+
+
+def chat_cap(s, n):
+    s = s if isinstance(s, str) else ""
+    return s if len(s) <= n else s[:n] + "\n…（太長，已截斷）"
+
+
+def chat_text(content):
+    if isinstance(content, str):
+        return content
+    out = []
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, dict):
+            if b.get("type") == "text":
+                out.append(str(b.get("text") or ""))
+            elif b.get("type") == "image":
+                out.append("[圖片]")
+    return "\n".join(out)
+
+
+def chat_tool_sum(inp):
+    for k in ("command", "file_path", "path", "pattern", "url", "query", "description", "prompt", "notebook_path"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            return re.sub(r"\s+", " ", v).strip()[:240]
+    return re.sub(r"\s+", " ", json.dumps(inp, ensure_ascii=False))[:240]
+
+
+def chat_parse(path):
+    """The transcript as turns: one per thing you typed, with what Claude said and did after it."""
+    turns, cur, pend = [], None, {}
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            # the big bookkeeping lines ("api-request…") start with their type; skip them unread
+            if len(line) > CHAT_LINE_MAX or (line.startswith('{"type":"') and not line.startswith(('{"type":"user"', '{"type":"assistant"'))):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("isSidechain") or not isinstance(d.get("message"), dict):
+                continue
+            kind, ts, content = d.get("type"), str(d.get("timestamp") or ""), d["message"].get("content")
+            if kind == "user":
+                if isinstance(content, list) and content and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                    for b in content:
+                        it = pend.pop(b.get("tool_use_id"), None)
+                        if it is not None:
+                            r = b.get("content")
+                            it["res"] = chat_cap(chat_text(r) if not isinstance(r, str) else r, CHAT_RES_CAP)
+                            it["err"] = bool(b.get("is_error"))
+                    if cur:
+                        cur["end"] = ts
+                    continue
+                text = chat_text(content)
+                s = text.strip()
+                if d.get("isMeta") or not s or s.startswith(("<local-command-stdout>", "<local-command-caveat>", "<system-reminder>")):
+                    continue
+                if s.startswith("[Request interrupted"):
+                    if cur:
+                        cur["interrupted"], cur["end"] = True, ts
+                    continue
+                if s.startswith("<task-notification>"):
+                    # a background task finished: Claude's own plumbing, not something you typed; keep it inside the turn
+                    if cur is not None:
+                        m2 = re.search(r"<summary>(.*?)</summary>", s, re.S)
+                        cur["items"].append({"k": "note", "t": chat_head(m2.group(1) if m2 else s, 300)})
+                        cur["end"] = ts
+                    continue
+                compact = bool(d.get("isCompactSummary")) or s.startswith("This session is being continued from a previous conversation")
+                if "<command-name>" in s[:300]:
+                    a = re.search(r"<command-name>(.*?)</command-name>", s, re.S)
+                    b = re.search(r"<command-args>(.*?)</command-args>", s, re.S)
+                    text = ((a.group(1) if a else "") + " " + (b.group(1) if b else "")).strip()
+                cur = {"n": len(turns), "ts": ts, "end": ts, "text": chat_cap(text, CHAT_CAP), "compact": compact,
+                       "interrupted": False, "items": [], "files": []}
+                turns.append(cur)
+            elif kind == "assistant" and cur is not None:
+                cur["end"] = ts
+                for b in content if isinstance(content, list) else []:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and str(b.get("text") or "").strip():
+                        cur["items"].append({"k": "text", "t": chat_cap(b["text"], CHAT_CAP)})
+                    elif b.get("type") == "tool_use":
+                        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                        it = {"k": "tool", "name": str(b.get("name") or "")[:60], "sum": chat_tool_sum(inp),
+                              "inp": chat_cap(json.dumps(inp, ensure_ascii=False, indent=1), 3000), "res": None, "err": False}
+                        pend[b.get("id")] = it
+                        cur["items"].append(it)
+                        fp = inp.get("file_path") or inp.get("notebook_path")
+                        if it["name"] in CHAT_EDIT_TOOLS and isinstance(fp, str):
+                            base = posixpath.basename(fp)
+                            if base and base not in cur["files"]:
+                                cur["files"].append(base)
+    return turns
+
+
+def chat_load(path):
+    """Parsed turns, cached until the file changes (a long transcript takes a moment to read)."""
+    with CHAT_LOCK:
+        now = time.monotonic()
+        hit = CHAT_CACHE.get(path)
+        if hit and now - hit[0] < CHAT_FRESH:
+            return hit[3]
+        try:
+            s = os.stat(path)
+        except OSError:
+            return None
+        if hit and hit[1] == s.st_mtime_ns and hit[2] == s.st_size:
+            CHAT_CACHE[path] = (now, hit[1], hit[2], hit[3])
+            return hit[3]
+        turns = chat_parse(path)
+        CHAT_CACHE.pop(path, None)
+        while len(CHAT_CACHE) >= CHAT_CACHE_MAX:
+            CHAT_CACHE.pop(next(iter(CHAT_CACHE)))
+        CHAT_CACHE[path] = (time.monotonic(), s.st_mtime_ns, s.st_size, turns)
+        return turns
+
+
+def chat_head(s, n):
+    s = re.sub(r"\s+", " ", s or "").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def chat_plain(s):
+    """Markdown noise out of a one-line preview (the full message is shown as written)."""
+    s = re.sub(r"```[^\n]*\n?", " ", s)
+    s = re.sub(r"^[\s|:-]*-{3,}[\s|:-]*$", " ", s, flags=re.M)                       # table rule rows
+    s = re.sub(r"^\s*\|(.*)\|\s*$", lambda m: m.group(1).replace("|", " · "), s, flags=re.M)
+    s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s, flags=re.M)
+    return s.replace("**", "").replace("`", "")
+
+
+def chat_result_idx(items):
+    """Which items are the answer rather than the work: everything Claude said after its last tool call, and the
+    longest piece of text (the report is often in the middle, followed by a short "memory updated" line)."""
+    texts = [i for i, it in enumerate(items) if it["k"] == "text"]
+    if not texts:
+        return []
+    last_tool = max([i for i, it in enumerate(items) if it["k"] == "tool"] or [-1])
+    keep = {i for i in texts if i > last_tool}
+    keep.add(max(texts, key=lambda i: len(items[i]["t"])))
+    return sorted(keep)
+
+
+def chat_row(t):
+    texts = [it["t"] for it in t["items"] if it["k"] == "text"]
+    return {"n": t["n"], "ts": t["ts"], "end": t["end"], "q": chat_head(t["text"], 200),
+            "a": chat_head(chat_plain(max(texts, key=len)), 240) if texts else "", "tools": sum(1 for it in t["items"] if it["k"] == "tool"),
+            "files": t["files"][:6], "compact": t["compact"], "interrupted": t["interrupted"]}
+
+
+def chat_search(turns, q):
+    pat, hits = re.compile(re.escape(q), re.I), []      # on the original text, so offsets stay right
+    for t in turns:
+        found, count = None, 0
+        parts = [("你", t["text"])] + [("Claude", it["t"]) for it in t["items"] if it["k"] == "text"] + \
+                [("工具", it["sum"]) for it in t["items"] if it["k"] == "tool"]
+        for who, text in parts:
+            for mm in pat.finditer(text):
+                count += 1
+                if found is None:
+                    a = max(0, mm.start() - 60)
+                    found = {"who": who, "snip": ("…" if a else "") + chat_head(chat_plain(text[a:mm.end() + 120]), 220)}
+        if found:
+            hits.append(dict(chat_row(t), who=found["who"], snip=found["snip"], count=count))
+            if len(hits) >= 200:
+                break
+    return hits
+
+
+async def chat_sessions(fresh=False):
+    """Local sessions that have a Claude transcript: {id, title, path, status, last, ok}."""
+    now = time.monotonic()
+    if not fresh and now - CHAT_LIST["t"] < 5 and CHAT_LIST["rows"]:
+        return CHAT_LIST["rows"]
+    rc, out, err = await run_cli(ad_cmd(FS_LOCAL, "list", "--json"), 30)
+    text = out.decode("utf-8", "replace")
+    i = min([x for x in (text.find("["), text.find("{")) if x >= 0] or [-1])
+    try:
+        data = json.loads(text[i:]) if i >= 0 else None
+    except ValueError:
+        data = None
+    data = data.get("sessions") if isinstance(data, dict) else data
+
+    def resolve():      # file-system calls: off the event loop (it also carries every terminal)
+        rows = []
+        for s in data if isinstance(data, list) else []:
+            if not isinstance(s, dict) or not CHAT_ID_RE.match(str(s.get("id") or "")):
+                continue
+            real = chat_transcript(s.get("transcript_path"))
+            rows.append({"id": s["id"], "title": str(s.get("title") or "")[:120], "path": str(s.get("path") or "")[:300],
+                         "status": str(s.get("status") or ""), "last": str(s.get("last_activity_at") or ""),
+                         "archived": bool(s.get("archived")), "tool": str(s.get("tool") or ""), "ok": bool(real), "_real": real})
+        return rows
+    rows = await asyncio.get_event_loop().run_in_executor(None, resolve)
+    CHAT_LIST["t"], CHAT_LIST["rows"] = now, rows
+    return rows
+
+
+async def handle_chat_page(req, writer):
+    try:
+        with open(os.path.join(State.static_dir, "chat.html"), "rb") as f:
+            body = f.read()
+    except OSError:
+        await respond(writer, 404, {"error": "missing chat.html"})
+        return
+    # Only the page's own inline script may run (pinned by its hash), so injected markup could not add another,
+    # and it can only talk to this proxy. Transcript text is still shown through textContent only.
+    m = re.search(rb"<script>(.*?)</script>", body, re.S)
+    digest = base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode() if m else ""
+    csp = ("default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; connect-src 'self'; "
+           "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % digest)
+    await respond(writer, 200, body, "text/html; charset=utf-8",
+                  [("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", csp)])
+
+
+async def handle_chat(req, writer):
+    """GET /__adk/chat/sessions | turns?id= | turn?id=&n= | search?id=&q=   (read-only, this machine only)"""
+    if cross_site(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    q = lambda k: (req.query.get(k) or [""])[0]
+    what = req.path.rsplit("/", 1)[1]
+    if what == "sessions":
+        rows = await chat_sessions(q("fresh") == "1")
+        await respond(writer, 200, {"ok": True, "sessions": [{k: v for k, v in r.items() if k != "_real"} for r in rows]})
+        return
+    if what not in ("turns", "turn", "search") or not CHAT_ID_RE.match(q("id")):
+        await respond(writer, 400, {"ok": False, "error": "bad-request"})
+        return
+    row = next((r for r in await chat_sessions() if r["id"] == q("id")), None)
+    if row is None or not row["_real"]:
+        await respond(writer, 404, {"ok": False, "error": "no-transcript"})
+        return
+    try:
+        turns = await asyncio.get_event_loop().run_in_executor(None, chat_load, row["_real"])
+    except Exception as e:  # noqa: BLE001 - an unreadable file is an answer, not a crash
+        await respond(writer, 502, {"ok": False, "error": "read-failed: %s" % str(e)[:120]})
+        return
+    if turns is None:
+        await respond(writer, 404, {"ok": False, "error": "no-transcript"})
+        return
+    if what == "turns":
+        await respond(writer, 200, {"ok": True, "title": row["title"], "path": row["path"], "turns": [chat_row(t) for t in turns]})
+    elif what == "search":
+        text = q("q").strip()
+        if not text or len(text) > 200:
+            await respond(writer, 400, {"ok": False, "error": "bad-request"})
+            return
+        await respond(writer, 200, {"ok": True, "hits": chat_search(turns, text)})
+    else:
+        try:
+            n = int(q("n"))
+        except ValueError:
+            n = -1
+        if not 0 <= n < len(turns):
+            await respond(writer, 404, {"ok": False, "error": "no-such-turn"})
+            return
+        t = turns[n]
+        await respond(writer, 200, {"ok": True, "n": n, "ts": t["ts"], "end": t["end"], "text": t["text"], "compact": t["compact"],
+                                    "interrupted": t["interrupted"], "items": t["items"],
+                                    "result": chat_result_idx(t["items"])})
+
+
 def iso_epoch(s):
     m = re.match(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)", str(s or ""))
     if not m:
@@ -1801,6 +2102,10 @@ async def handle(reader, writer):
             await handle_fs(req, reader, writer)
         elif req.path == "/__adk/recall" and req.method == "GET":
             await handle_recall(req, reader, writer)
+        elif req.path == "/__adk/chat" and req.method == "GET":
+            await handle_chat_page(req, writer)
+        elif req.path.startswith("/__adk/chat/") and req.method == "GET":
+            await handle_chat(req, writer)
         elif req.path == "/__adk/remote/restart":
             await handle_restart(req, reader, writer)
         elif req.path == "/__adk/remote/create":

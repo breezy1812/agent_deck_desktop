@@ -70,7 +70,8 @@ $BundleFiles = @(
     @{ Rel = 'adk_proxy.py';       Src = 'adk_proxy.py' },
     @{ Rel = 'static/desktop.js';  Src = 'static\desktop.js' },
     @{ Rel = 'static/desktop.css'; Src = 'static\desktop.css' },
-    @{ Rel = 'static/appearance.js'; Src = 'static\appearance.js' }
+    @{ Rel = 'static/appearance.js'; Src = 'static\appearance.js' },
+    @{ Rel = 'static/chat.html';   Src = 'static\chat.html' }
 )
 
 $DefaultConfig = [ordered]@{
