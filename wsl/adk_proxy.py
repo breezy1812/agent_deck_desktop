@@ -1439,7 +1439,7 @@ async def handle_chat_page(req, writer):
     m = re.search(rb"<script>(.*?)</script>", body, re.S)
     digest = base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode() if m else ""
     csp = ("default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; connect-src 'self'; "
-           "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % digest)
+           "base-uri 'none'; form-action 'none'; frame-ancestors 'self'" % digest)
     await respond(writer, 200, body, "text/html; charset=utf-8",
                   [("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", csp)])
 

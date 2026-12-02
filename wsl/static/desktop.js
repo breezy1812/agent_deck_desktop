@@ -62,7 +62,7 @@
 
   function nativeButtons(group) {
     return Array.prototype.filter.call(group.querySelectorAll('button'), function (b) {
-      return !b.classList.contains('adk-split-btn')
+      return !b.classList.contains('adk-split-btn') && !b.classList.contains('adk-hist-btn')
     })
   }
 
@@ -80,6 +80,54 @@
       var want = (on && !!chat && chat.getAttribute('aria-pressed') === 'true') ? 'true' : 'false'
       // only touch the attribute when it changes, or the MutationObserver would loop
       if (btn && btn.getAttribute('aria-pressed') !== want) btn.setAttribute('aria-pressed', want)
+    }
+    syncHist()
+  }
+
+  // ---- 紀錄: the conversation history (chat.html) shown inside the window, over the terminal / chat area
+  function curSessionId() {
+    var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    return m ? decodeURIComponent(m[1]) : ''
+  }
+  function histPane() { return document.querySelector('.term-wrap > .adk-hist') }
+  function histClose() {
+    var p = histPane()
+    if (p) p.remove()
+    var w = document.querySelector('.term-wrap')
+    if (w) w.classList.remove('adk-hist-on')
+    syncHist()
+    setTimeout(function () { window.dispatchEvent(new Event('resize')) }, 60)
+  }
+  function histToggle() {
+    if (histPane()) { histClose(); return }
+    var wrap = document.querySelector('.term-wrap')
+    var id = curSessionId()
+    if (!wrap || !id) { toast('找不到目前的 session'); return }
+    var p = document.createElement('div')
+    p.className = 'adk-hist'
+    p.setAttribute('data-id', id)
+    var f = document.createElement('iframe')
+    f.title = '對話紀錄'
+    f.src = '/__adk/chat?embed=1&theme=' + (root.getAttribute('data-theme') === 'light' ? 'light' : 'dark') + '&id=' + encodeURIComponent(id)
+    p.appendChild(f)
+    wrap.classList.add('adk-hist-on')
+    wrap.appendChild(p)
+    var tg = wrap.querySelector('.session-view-toggle')
+    if (tg) p.style.top = (tg.offsetTop + tg.offsetHeight + 8) + 'px'
+    syncHist()
+  }
+  // keep the 紀錄 button honest: the pane goes away when the session changed or the view was rebuilt
+  function syncHist() {
+    var p = histPane()
+    if (p && p.getAttribute('data-id') !== curSessionId()) {
+      p.remove(); p = null
+      var w = document.querySelector('.term-wrap')
+      if (w) w.classList.remove('adk-hist-on')
+    }
+    var bs = document.querySelectorAll('.session-view-toggle .adk-hist-btn')
+    for (var i = 0; i < bs.length; i++) {
+      var want = p ? 'true' : 'false'
+      if (bs[i].getAttribute('aria-pressed') !== want) bs[i].setAttribute('aria-pressed', want)
     }
   }
 
@@ -106,12 +154,22 @@
       setSplit(true)
     })
     group.appendChild(btn)
+    var hb = document.createElement('button')
+    hb.type = 'button'
+    hb.className = 'adk-hist-btn'
+    hb.textContent = '紀錄'
+    hb.title = '這個 session 的對話紀錄：依日期、逐次來回'
+    hb.setAttribute('aria-pressed', 'false')
+    hb.addEventListener('click', function (e) { e.preventDefault(); histToggle() })
+    group.appendChild(hb)
     if (!group.__adkListening) {
       group.__adkListening = true
       // Terminal / Chat chosen directly -> leave split mode
       group.addEventListener('click', function (e) {
         var b = e.target && e.target.closest && e.target.closest('button')
-        if (b && !b.classList.contains('adk-split-btn')) setSplit(false)
+        var isHist = !!b && b.classList.contains('adk-hist-btn')
+        if (b && !isHist) histClose()
+        if (b && !isHist && !b.classList.contains('adk-split-btn')) setSplit(false)
         if (b && /chat/i.test(b.textContent || '') && !b.classList.contains('adk-split-btn')) focusChatSoon()
       }, true)
     }
@@ -3571,6 +3629,8 @@
   function chatOpen() {
     if (remoteView) { toast('對話紀錄目前只支援本機的 session，遠端 session 請先切回本機的 session'); return }
     var m = location.pathname.match(/^\/s\/([^/]+)$/)
+    // in a session: show it inside the window (the 紀錄 button); elsewhere open the full page with the session list
+    if (m && document.querySelector('.term-wrap .adk-hist-btn')) { histToggle(); return }
     window.open('/__adk/chat' + (m ? '?id=' + encodeURIComponent(decodeURIComponent(m[1])) : ''), 'adk-chat')
   }
   var PAL_CMDS = [

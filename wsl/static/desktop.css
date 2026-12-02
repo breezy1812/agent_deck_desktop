@@ -88,6 +88,13 @@ html.adk-split .session-view-toggle:has(.adk-split-btn[aria-pressed="true"]) but
   border-color: var(--border, #444);
 }
 
+/* ---------- 紀錄: conversation history inside the window ---------- */
+.term-wrap.adk-hist-on { position: relative; }
+.term-wrap > .adk-hist { position: absolute; left: 0; right: 0; bottom: 0; top: 40px; z-index: 5;
+  border: 1px solid var(--border, #444); border-radius: 8px; overflow: hidden; background: var(--bg, #14171c); }
+.term-wrap > .adk-hist > iframe { display: block; width: 100%; height: 100%; border: 0; }
+.session-view-toggle .adk-hist-btn[aria-pressed="true"] { color: var(--text-hi, #fff); border-color: var(--accent, #7aa2f7); }
+
 /* ---------- easier-to-read markdown in the chat ---------- */
 html.adk-desktop .session-chat .cc-md {
   font-size: var(--adk-chat-fs, 13.5px);

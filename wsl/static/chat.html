@@ -10,9 +10,13 @@
   --accent-bg: #e8f0fe; --chip: #eef0f4; --hit: #ffe58a; --err: #c0392b; --code: #f1f3f6;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #14171c; --panel: #1b1f26; --line: #2b313b; --text: #e3e7ee; --mute: #8b94a6; --accent: #6ea0ff;
+  :root:not([data-theme]) { --bg: #14171c; --panel: #1b1f26; --line: #2b313b; --text: #e3e7ee; --mute: #8b94a6; --accent: #6ea0ff;
     --accent-bg: #223052; --chip: #262c36; --hit: #6b5a12; --err: #ff7b6b; --code: #12151a; }
 }
+:root[data-theme="dark"] { --bg: #14171c; --panel: #1b1f26; --line: #2b313b; --text: #e3e7ee; --mute: #8b94a6; --accent: #6ea0ff;
+    --accent-bg: #223052; --chip: #262c36; --hit: #6b5a12; --err: #ff7b6b; --code: #12151a; }
+/* inside Agent Deck (?embed=1): the session is already chosen, so no session list */
+:root.embed .side { display: none; }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--text); font: 14px/1.55 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif; display: flex; }
@@ -89,6 +93,9 @@ details.tool .in { padding: 0 9px 8px; }
 <script>
 (function () {
   'use strict'
+  var qs = new URLSearchParams(location.search)
+  if (qs.get('embed') === '1') document.documentElement.classList.add('embed')
+  if (qs.get('theme') === 'light' || qs.get('theme') === 'dark') document.documentElement.setAttribute('data-theme', qs.get('theme'))
   var $ = function (id) { return document.getElementById(id) }
   var sessions = [], cur = null, turns = [], collapsed = {}, opened = {}, query = '', searchHits = null, tmr = 0
   var seq = 0, sseq = 0      // which session load / which search is the current one (answers to older ones are dropped)
@@ -153,7 +160,7 @@ details.tool .in { padding: 0 9px 8px; }
     cur = s; query = ''; searchHits = null; opened = {}; collapsed = {}; turns = []; sseq++
     $('q').value = ''; $('q').disabled = true; $('fold').disabled = true
     $('ttl').textContent = s.title || s.id; $('sub').textContent = '讀取中…'
-    try { history.replaceState(null, '', '?id=' + encodeURIComponent(s.id)) } catch (e) { /* ignore */ }
+    try { qs.set('id', s.id); history.replaceState(null, '', '?' + qs.toString()) } catch (e) { /* ignore */ }
     renderSessions()
     var my = ++seq
     $('scroll').textContent = ''
