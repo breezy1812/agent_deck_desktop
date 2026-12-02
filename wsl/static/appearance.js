@@ -22,6 +22,8 @@
     termCursor: 'block',  // block | bar | underline
     hiddenTabs: ['conductor', 'watchers'],   // agent-deck top tabs to hide (web placeholders by default)
     showUsage: true,      // Claude / Codex quota in the status bar
+    termPick: true,       // Alt+click an inline-code span in a terminal pastes it into the input line
+    pickColor: 153,       // the 256-colour palette index Claude Code draws inline code with
     blockSuspend: true,   // Ctrl+Z in a terminal is swallowed (it would suspend Claude Code to the shell's background)
     fastPaste: true,      // Ctrl+V in a terminal pastes the clipboard text (not a raw Ctrl+V for the program to handle)
   }
@@ -90,6 +92,8 @@
     o.showUsage = o.showUsage !== false
     o.fastPaste = o.fastPaste !== false
     o.blockSuspend = o.blockSuspend !== false
+    o.termPick = o.termPick !== false
+    o.pickColor = (typeof o.pickColor === 'number' && o.pickColor >= 0 && o.pickColor <= 255 && o.pickColor % 1 === 0) ? o.pickColor : 153
     o.uiFontCustom = cleanFont(o.uiFontCustom)
     o.monoFontCustom = cleanFont(o.monoFontCustom)
     return o

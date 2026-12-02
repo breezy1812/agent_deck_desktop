@@ -1038,8 +1038,105 @@
     }, true)
   }
 
+  // Alt+click on an inline-code span in a terminal (Claude Code draws `like this` in one palette colour, 153 by
+  // default) pastes that span into the input line. Only the clicked line is looked at. Anything unexpected -> do
+  // nothing and let xterm handle the click as usual; the paste never presses Enter.
+  function pickCfg() {
+    var o = AP ? AP.load() : {}
+    return { on: o.termPick !== false, color: (typeof o.pickColor === 'number') ? o.pickColor : 153 }
+  }
+  function pickRun(buf, y, x, color) {
+    var cell = buf.getNullCell()
+    function hit(line, cx, strict) {
+      var c = line.getCell(cx, cell)
+      if (!c) return false
+      if (c.getWidth() === 0) return !strict && cx > 0 && hit(line, cx - 1, false)    // second half of a wide character
+      return c.isFgPalette() && c.getFgColor() === color && !c.isInverse() && c.isBgDefault()
+    }
+    // the coloured run around column x of one line: [from, to, last column holding text], or null
+    function span(line, cx) {
+      var last = line.length - 1
+      if (cx > 0) { var c0 = line.getCell(cx, cell); if (c0 && c0.getWidth() === 0) cx-- }   // clicked the right half of a wide character
+      if (!hit(line, cx, true)) return null
+      var from = cx, to = cx
+      while (from > 0 && hit(line, from - 1, false)) from--
+      while (to < last && hit(line, to + 1, false)) to++
+      return { from: from, to: to }
+    }
+    function used(line) {                                                      // columns up to the last non-blank
+      for (var c = line.length - 1; c >= 0; c--) { var k = line.getCell(c, cell); var ch = k && k.getChars(); if (ch && ch !== ' ') return c + 1 }
+      return 0
+    }
+    function firstText(line) { var t = line.translateToString(false); return t.length - t.replace(/^s+/, '').length }
+    var line = buf.getLine(y)
+    if (!line) return ''
+    var sp = span(line, x)
+    if (!sp) return ''
+    var parts = [line.translateToString(false, sp.from, sp.to + 1)]
+    // Claude Code wraps long text itself, so a long path / command can continue on the next line (indented):
+    // follow it only when the line is nearly full and the next line starts with the same colour
+    var cur = line, from = sp.from, to = sp.to, n = 0
+    while (n++ < 3 && used(cur) - 1 === to && to >= cur.length - 14) {
+      var nxt = buf.getLine(y + n)
+      if (!nxt) break
+      var ft = firstText(nxt)
+      var s2 = span(nxt, ft)
+      if (!s2 || s2.from !== ft) break
+      parts.push(nxt.translateToString(false, s2.from, s2.to + 1))
+      cur = nxt; to = s2.to
+    }
+    n = 0
+    cur = line
+    while (n++ < 3 && from === firstText(cur) && y - n >= 0) {
+      var prv = buf.getLine(y - n)
+      if (!prv || used(prv) < prv.length - 14) break
+      var s3 = span(prv, used(prv) - 1)
+      if (!s3 || s3.to !== used(prv) - 1) break
+      parts.unshift(prv.translateToString(false, s3.from, s3.to + 1))
+      cur = prv; from = s3.from
+      if (from !== firstText(prv)) break
+    }
+    return parts.join('').trim()
+  }
+  function pickText(term, host, e, color) {
+    var scr = host.querySelector('.xterm-screen') || host
+    var r = scr.getBoundingClientRect()
+    if (!term.cols || !term.rows || r.width <= 0 || r.height <= 0) return ''
+    var col = Math.floor((e.clientX - r.left) / (r.width / term.cols))
+    var row = Math.floor((e.clientY - r.top) / (r.height / term.rows))
+    if (col < 0 || row < 0 || col >= term.cols || row >= term.rows) return ''
+    var buf = term.buffer.active
+    var text = pickRun(buf, buf.viewportY + row, col, color)
+    if (text.length < 2 || text.length > 200 || /…$/.test(text)) return ''
+    // the status line / usage counters share the colour: 442.8k tok, 45%, $1.20, 1.2k/200k
+    if (/^[\d.,]+\s?[kKmM]?(\s?tok(en)?s?)?$|^[\d.,]+\s?%$|^\$[\d.,]+$|^[\d.,]+[kKmM]?\/[\d.,]+[kKmM]?$/.test(text)) return ''
+    return text
+  }
+  function installTermPick(term, fallbackHost) {
+    var host = (term && term.element) || fallbackHost
+    if (!host) return
+    host.__adkPickTerm = term                    // the frame may be reused by a new terminal: always act on the latest
+    if (host.__adkPick) return
+    host.__adkPick = true
+    host.addEventListener('mousedown', function (e) {
+      var term = host.__adkPickTerm
+      if (e.button !== 0 || !e.altKey || e.ctrlKey || e.shiftKey || e.metaKey) return
+      try {
+        var cfg = pickCfg()
+        if (!cfg.on) return
+        var text = pickText(term, host, e, cfg.color)
+        if (!text) return
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        term.paste(text)
+        term.focus()
+      } catch (err) { /* never get in the way of the terminal's own mouse handling */ }
+    }, true)
+  }
+
   function remoteTermKeys(term, frame) {
     installFastPaste(term, frame)
+    installTermPick(term, frame)
     term.attachCustomKeyEventHandler(function (e) {
       if (e.type === 'keydown' && !e.isComposing && e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
         termInput('\n')
@@ -1707,6 +1804,7 @@
     pv.localTerms = pv.localTerms.filter(function (t) { return t.element && document.contains(t.element) }).concat([term])
     pvInstallLinks(term, ctxFn)
     installFastPaste(term, null)
+    installTermPick(term, null)
     if (typeof apApplyTerm === 'function') apApplyTerm(term, false)
     if (typeof tbHookTerm === 'function') tbHookTerm(term)
     var h = term.options && term.options.linkHandler
@@ -2714,6 +2812,25 @@
     bzLab.appendChild(bzCb)
     bzLab.appendChild(document.createTextNode(' 停用 Ctrl+Z（避免 Claude Code 被暫停）'))
     body.appendChild(apRow('終端機', bzLab, '在終端機按 Ctrl+Z 會讓 Claude Code 暫停並退回 shell（出現「Run fg」），網頁終端機很難救回來。開啟時 Desktop 直接吃掉這個按鍵，不會送給程式。vim 等需要 Ctrl+Z 的程式請關閉。'))
+    var tpLab = el('label', 'adk-ap-check')
+    var tpCb = el('input')
+    tpCb.type = 'checkbox'
+    tpCb.checked = o.termPick
+    tpCb.addEventListener('change', function () { apSet('termPick', tpCb.checked, true) })
+    tpLab.appendChild(tpCb)
+    tpLab.appendChild(document.createTextNode(' Alt+點 終端機裡的行內程式碼，貼進輸入列'))
+    var pcIn = el('input')
+    pcIn.type = 'number'
+    pcIn.min = '0'
+    pcIn.max = '255'
+    pcIn.step = '1'
+    pcIn.value = String(o.pickColor)
+    pcIn.style.width = '4.5em'
+    pcIn.title = '行內程式碼的顏色編號（256 色），預設 153'
+    pcIn.addEventListener('change', function () { var v = Math.round(Number(pcIn.value)); if (v >= 0 && v <= 255) apSet('pickColor', v, true) })
+    tpLab.appendChild(document.createTextNode('　顏色編號 '))
+    tpLab.appendChild(pcIn)
+    body.appendChild(apRow('', tpLab, '按住 Alt 點 Claude 回覆裡用反引號標出的詞（淺藍色），就會貼進輸入列，不會按 Enter。點到別的地方則照常運作。若換了 Claude Code 主題而點不到，改右邊的顏色編號（256 色，預設 153）。狀態列上同色的數字不會被取。'))
     body.appendChild(apRow('', fpLab, '關閉時，Ctrl+V 會原封不動送給 Claude Code，由它自己讀剪貼簿（在 WSL 約慢半秒，但可貼圖片）。開啟時剪貼簿裡是圖片仍會交給它處理。'))
     body.appendChild(apSection('其他'))
     var tips = el('div', 'adk-ap-tips')
@@ -3521,6 +3638,7 @@
       ['Alt+Shift+`', '反方向移動'],
       ['Alt+W', '跳到下一個等待回覆的 session'],
       ['Alt+1／2／3', 'Terminal／Chat／並排'],
+      ['Alt+點', '終端機裡 Claude 用反引號標出的詞（淺藍色）：貼進輸入列'],
       ['Alt+K', '指令面板：session、遠端 session、搜尋對話（終端機外也可以按 Ctrl+K）'],
     ]],
     ['找東西', [
