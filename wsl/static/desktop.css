@@ -688,8 +688,10 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
   border-radius: var(--rad, 16px); rotate: var(--rot, 0deg); text-align: left; cursor: pointer; color: #16161e; font: 500 12.5px inherit; font-family: inherit; transform-origin: 50% 100%;
   background: radial-gradient(140% 220% at 20% 8%, color-mix(in srgb, var(--c) 62%, #fff) 0%, color-mix(in srgb, var(--c) calc(80% + var(--v) * 8%), #1a1b26) 50%, color-mix(in srgb, var(--c) 56%, #1a1b26) 100%);
   box-shadow: 0 10px 16px -10px rgba(0, 0, 0, .55), 0 0 14px -5px color-mix(in srgb, var(--c) 60%, transparent), inset 0 0 0 1px rgba(255, 255, 255, .2), inset 0 -8px 12px -2px rgba(22, 22, 30, .18), inset 0 3px 4px rgba(255, 255, 255, .35); }
-.adk-pb:focus-visible { outline: 2px solid var(--text-hi, var(--text)); outline-offset: 3px; }
-.adk-tilt { display: flex; align-items: center; gap: 8px; height: 100%; padding: 0 14px 0 10px; border-radius: inherit; }
+.adk-tilt:focus-visible, .adk-bye:focus-visible { outline: 2px solid var(--text-hi, var(--text)); outline-offset: 3px; }
+.adk-tilt { display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 0 54px 0 10px; border: 0; border-radius: inherit; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.adk-bye { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); padding: 3px 7px; border: 0; border-radius: 9px; background: rgba(0, 0, 0, .12); color: inherit; font: 600 11px inherit; font-family: inherit; cursor: pointer; }
+.adk-bye:hover { background: rgba(0, 0, 0, .25); }
 .adk-pb .adk-nm { font-size: 12.5px; font-weight: 500; }
 .adk-pb .adk-meta { color: inherit; padding: 1px 7px; border-radius: 9px; background: rgba(0, 0, 0, .09); }
 .adk-pg { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 12px 0 8px; border: 1.5px dashed color-mix(in srgb, var(--status-running, #73daca) 65%, transparent); border-radius: 13px; font-size: 11.5px; color: var(--muted); }
@@ -715,8 +717,6 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 @keyframes adk-zz { 0%, 100% { transform: translateY(0); opacity: .2; } 50% { transform: translateY(-3px); opacity: .7; } }
 .adk-pb.adk-asleep .adk-tilt { animation: adk-breathe 3.4s ease-in-out infinite; }
 @keyframes adk-breathe { 50% { transform: perspective(260px) scale(1.012, .97); } }
-.adk-fill { position: absolute; inset: 0; width: 0; border-radius: inherit; background: rgba(255, 255, 255, .34); pointer-events: none; }
-.adk-fill.go { width: 100%; transition: width 1.5s linear; }
 .adk-star { position: absolute; width: 14px; height: 14px; margin: -7px; pointer-events: none; fill: color-mix(in srgb, var(--c) 35%, #fff); stroke: color-mix(in srgb, var(--c) 65%, #1a1b26); stroke-width: 1.2; }
 .adk-more { position: absolute; left: 50%; transform: translateX(-50%); z-index: 2; padding: 3px 12px; border-radius: 12px; border: 1px solid var(--border-hi, var(--border)); background: var(--panel); color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; box-shadow: 0 4px 10px rgba(0, 0, 0, .35); }
 .adk-more:hover { color: var(--text); border-color: var(--accent); }

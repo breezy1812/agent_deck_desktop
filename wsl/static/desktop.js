@@ -461,7 +461,7 @@
   var lastAct = {}
   function lAct(s) { return (s && lastAct[s.id]) || '' }
   function loadLastAct() {
-    if (!seenOn() || document.visibilityState !== 'visible') return
+    if (document.visibilityState !== 'visible') return
     fetch('/__adk/chat/sessions', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (d) {
@@ -469,7 +469,7 @@
         var m = {}
         d.sessions.forEach(function (x) { if (x && x.id && x.last) m[x.id] = String(x.last) })
         lastAct = m
-        if (updateLocalSeen()) applyLocalSeen()
+        updateLocalSeen(); applyLocalSeen()
       })
       .catch(function () { /* keep the last values */ })
   }
@@ -1521,14 +1521,14 @@
   function allEntries() {
     var list = []
     localSessions.forEach(function (s) {
-      list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: effLocal(s),
+      list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: effLocal(s), rawStatus: s.status || 'idle',
         tool: s.tool || '', group: s.groupPath || '', where: '本機' })
     })
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
     rs.forEach(function (r) {
       liveSessions(r).forEach(function (s) {
         list.push({ key: 'r:' + r.name + '/' + s.id, kind: 'remote', name: r.name, id: s.id, title: s.title || s.id,
-          status: effStatus(r.name, s), tool: s.tool || '', group: s.group || '', where: r.name })
+          status: effStatus(r.name, s), rawStatus: s.status || 'idle', tool: s.tool || '', group: s.group || '', where: r.name })
       })
     })
     return list
@@ -1672,24 +1672,63 @@
   }
 
   // ------------------------------------------------------------------ 待處理: a second sidebar tab
-  // "全部" is agent-deck's own list (left alone, only hidden while 待處理 is shown). 待處理 holds just the sessions
-  // that need attention: the ones waiting for you (oldest at the bottom) and, above them, the ones still running.
-  // Idle sessions are not listed; to wake one, go back to 全部. "Waiting" is the same as everywhere else here:
-  // a session that was seen (see the local / remote "seen" above) counts as idle and leaves the list.
+  // Seen is a display status; pending capsules remain until explicitly dismissed.
+  // Persist the activity that was dismissed so a new response can bring it back.
   var PEND_TAB_KEY = 'adk.sideTab'
+  var PEND_ITEMS_KEY = 'adk.pendingItems'
+  var pendingItems = {}
+  try { pendingItems = JSON.parse(lsGet(PEND_ITEMS_KEY, '{}')) || {} } catch (e) { pendingItems = {} }
   var pend = { tab: lsGet(PEND_TAB_KEY, 'all') === 'pend' ? 'pend' : 'all', els: {}, gh: {}, first: {}, sig: '', n: 0, tabs: null, panel: null }
   function pendOn() { return !AP || AP.load().pendTab !== false }
-  function entryAt(e) {
+  function entryActivity(e) {
     var raw = e.kind === 'remote' ? ((findRemote(e.name, e.id) || {}).session || {}).last_activity_at : lastAct[e.id]
-    var t = raw ? Date.parse(raw) : NaN
-    if (isNaN(t)) t = pend.first[e.key] || (pend.first[e.key] = Date.now())     // not told: when this window first saw it
+    return raw ? String(raw) : ''
+  }
+  function entryAt(e) {
+    var t = Date.parse(entryActivity(e))
+    if (isNaN(t)) t = pend.first[e.key] || (pend.first[e.key] = Date.now())
     return t
   }
   function pendEntries() {
-    var es = allEntries().filter(function (e) { return e.status === 'waiting' || e.status === 'running' })
-    es.forEach(function (e) { e.at = e.status === 'waiting' ? entryAt(e) : 0 })
+    var changed = false, es = [], landed = [], top = Date.now()
+    allEntries().forEach(function (e) {
+      var item = pendingItems[e.key], act = entryActivity(e), resurfaced = false
+      if (e.rawStatus === 'running') {
+        if (!item) item = pendingItems[e.key] = { kept: false, act: act }
+        if (!item.ran) { item.ran = true; changed = true }
+        es.push(e)
+        return
+      }
+      if (e.rawStatus === 'waiting') {
+        if (!item) { item = pendingItems[e.key] = { kept: true, act: act }; changed = true }
+        else if (!item.kept && (item.ran || (act && item.act && act !== item.act))) {
+          item.kept = true; item.act = act; resurfaced = true; changed = true
+        } else if (!item.act && act) { item.act = act; changed = true }
+      }
+      if (!item || !item.kept) return
+      e.at = entryAt(e)
+      e.pending = true
+      es.push(e)
+      if (item.ran || resurfaced) { landed.push(e); item.ran = false }
+      else if (!item.pileAt && !isNaN(Date.parse(act))) { item.pileAt = e.at; changed = true }
+      e.pileAt = item.pileAt || e.at
+      top = Math.max(top, e.pileAt)
+    })
+    // Activity timestamps can lag the status update. A returning capsule joins the
+    // top of the existing pile, and later timestamps must not move it underneath.
+    landed.sort(function (a, b) { return a.at - b.at })
+    landed.forEach(function (e) {
+      e.pileAt = pendingItems[e.key].pileAt = ++top
+      changed = true
+    })
+    if (changed) lsSet(PEND_ITEMS_KEY, JSON.stringify(pendingItems))
     return es
   }
+  window.addEventListener('storage', function (e) {
+    if (e.key !== PEND_ITEMS_KEY) return
+    try { pendingItems = JSON.parse(e.newValue || '{}') || {} } catch (err) { pendingItems = {} }
+    pend.sig = ''; renderPend()
+  })
   // The look: soft clay capsules with a dark face cut out of the body. Colours are the UI's own accents (yellow = waiting,
   // teal = running and red = error stay free). The face (eyes, mouth) and the shape come from the session's name, so a
   // session always looks the same. Faces are drawn in a 44 x 30 box with currentColor.
@@ -1737,7 +1776,11 @@
   function setClayFace(svg, kind) { if (svg.getAttribute('data-k') === kind) return; svg.setAttribute('data-k', kind); svg.innerHTML = clayFace(kind, svg.p) }
   // waiting longer = sleepier: awake, then drowsy, then asleep (30 minutes in all)
   var PEND_LIFE = 30 * 60 * 1000
-  function clayKind(e) { var age = (Date.now() - e.at) / PEND_LIFE; return age > .66 ? 'asleep' : age > .36 ? 'sleepy' : 'attentive' }
+  function clayKind(e) {
+    if (e.rawStatus === 'running') return 'thinking'
+    var age = (Date.now() - e.at) / PEND_LIFE
+    return age > .66 ? 'asleep' : age > .36 ? 'sleepy' : 'attentive'
+  }
   function clayColor(e) { return CLAY_COLORS[clayHash(e.where + '/' + (e.group || '')) % CLAY_COLORS.length] }
   // ---- motion: a drop with a squash, a happy hop out, a face that follows the pointer, small moods now and then.
   // Everything here is skipped for reduced motion / the "動畫" setting; the timers idle while the window is not focused
@@ -1782,7 +1825,7 @@
       a.onfinish = (function (n) { return function () { n.remove() } })(st)
     }
   }
-  // happy = it was read (it went idle); otherwise (it ran again) it just fades
+  // A manual bye gets the happy hop; other removals just fade.
   function pendLeave(n, pile, happy) {
     n.classList.add('adk-leaving'); n.style.pointerEvents = 'none'
     var done = function () { pendFlip(pile, function () { n.remove() }) }
@@ -1903,7 +1946,7 @@
   }
   function renderPend() {
     if (!ensurePend()) return
-    var es = pendEntries(), w = es.filter(function (e) { return e.status === 'waiting' }), run = es.filter(function (e) { return e.status === 'running' })
+    var es = pendEntries(), w = es.filter(function (e) { return e.pending && e.rawStatus !== 'running' }), run = es.filter(function (e) { return e.rawStatus === 'running' })
     var badge = pend.tabs.querySelector('.adk-badge')
     if (badge && badge.textContent !== String(w.length)) {
       badge.textContent = String(w.length)
@@ -1911,21 +1954,37 @@
       if (w.length > pend.n) { badge.classList.remove('bump'); void badge.offsetWidth; badge.classList.add('bump') }
     }
     pend.n = w.length
-    w.sort(function (a, b) { return a.at - b.at })
+    w.sort(function (a, b) { return a.pileAt - b.pileAt })
     run.sort(function (a, b) { return a.title.localeCompare(b.title) })
-    var sig = w.map(function (e) { return e.key + '|' + e.title }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title }).join(',')
+    var sig = w.map(function (e) { return e.key + '|' + e.title + '|' + e.rawStatus + '|' + e.at }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title }).join(',')
     if (sig === pend.sig) return
     pend.sig = sig
     var pile = pend.panel.querySelector('.adk-pp'), air = pend.panel.querySelector('.adk-air')
-    var status = {}; allEntries().forEach(function (e) { status[e.key] = e.status })
-    var first = !pend.ready
+    var first = !pend.ready, running = {}
+    run.forEach(function (e) { running[e.key] = true })
+    // A bye animation can still be in the DOM when the same session starts running.
+    Array.prototype.forEach.call(pile.children, function (n) {
+      if (n.classList.contains('adk-leaving') && running[n._key]) n.remove()
+    })
     var sync = function (box, map, list, make, isPile) {
       var keep = {}
+      list.forEach(function (e) { keep[e.key] = true })
+      // Mark departing capsules before ordering survivors, so they stay in place during their exit.
+      Object.keys(map).forEach(function (k) {
+        if (keep[k]) return
+        var n = map[k]; delete map[k]
+        if (isPile && running[k]) pendFlip(pile, function () { n.remove() })
+        else if (isPile) pendLeave(n, pile, !!n._bye); else n.remove()
+      })
       list.forEach(function (e, i) {
-        keep[e.key] = true
         var n = map[e.key], isNew = false
         if (!n) { n = make(e); map[e.key] = n; isNew = true }
-        n._e = e
+        n._e = e; n._key = e.key
+        if (isPile) {
+          var kind = clayKind(e)
+          n.classList.toggle('adk-asleep', kind === 'asleep')
+          if (!n.hov && !n.quirk) setClayFace(n.fc, kind)
+        }
         n.querySelector('.adk-nm').textContent = e.title
         var meta = n.querySelector('.adk-meta')
         if (meta && !n.classList.contains('adk-pg')) meta.textContent = [e.tool, e.where === '本機' ? '' : e.where].filter(Boolean).join(' · ')
@@ -1933,27 +1992,27 @@
         if (kids[i] !== n) box.insertBefore(n, kids[i] || null)
         if (isNew && isPile && !first) pendDrop(n, pile)
       })
-      Object.keys(map).forEach(function (k) {
-        if (keep[k]) return
-        var n = map[k]; delete map[k]
-        if (isPile) pendLeave(n, pile, status[k] === 'idle'); else n.remove()
-      })
     }
     sync(pile, pend.els, w, function (e) {
-      var b = el('button', 'adk-pb'), p = clayPersona(e.where + '/' + e.title), t = el('span', 'adk-tilt')
-      b.type = 'button'
+      var b = el('div', 'adk-pb'), p = clayPersona(e.where + '/' + e.title), t = el('button', 'adk-tilt')
+      t.type = 'button'
       b.style.setProperty('--c', clayColor(e)); b.style.setProperty('--v', p.v); b.style.setProperty('--rad', p.rad)
       b.style.setProperty('--rot', p.rot); b.style.setProperty('--inset', p.inset); b.style.alignSelf = p.al
       b.fc = clayEl(clayKind(e), p)
       t.appendChild(b.fc); t.appendChild(el('span', 'adk-nm')); t.appendChild(el('span', 'adk-meta'))
       b.appendChild(t)
-      var fill = el('span', 'adk-fill'); b.appendChild(fill)
+      var bye = el('button', 'adk-bye', 'bye'); bye.type = 'button'
+      bye.setAttribute('aria-label', '將 ' + e.title + ' 移出待處理')
+      bye.title = '移出待處理'
+      b.appendChild(bye)
       b.classList.toggle('adk-asleep', b.fc.getAttribute('data-k') === 'asleep')
-      b.addEventListener('click', function () {
-        goTo(b._e)
-        if (!pendAnimOn()) return
-        fill.classList.remove('go'); void fill.offsetWidth; fill.classList.add('go')      // the 1.5 s it takes to count as seen
-        setTimeout(function () { fill.classList.remove('go') }, 1700)
+      t.addEventListener('click', function () { goTo(b._e) })
+      bye.addEventListener('click', function () {
+        var item = pendingItems[b._e.key]
+        if (!item) return
+        item.kept = false; item.act = entryActivity(b._e); item.ran = b._e.rawStatus === 'running'
+        lsSet(PEND_ITEMS_KEY, JSON.stringify(pendingItems))
+        b._bye = true; pend.sig = ''; renderPend()
       })
       return b
     }, true)
@@ -3242,7 +3301,7 @@
     paLab.appendChild(document.createTextNode(' 「待處理」的動畫與互動（落下、跳走、臉跟著游標）'))
     var ptBox = el('div', 'adk-ap-checks')
     ptBox.appendChild(ptLab); ptBox.appendChild(paLab)
-    body.appendChild(apRow('側欄', ptBox,'側欄頂端多一個「全部｜待處理」切換。「待處理」只列出等你回覆（最早回完的在最下面）和執行中的 session，閒置的不出現；要找閒置的 session，切回「全部」。看過的 session 會自動離開清單。'))
+    body.appendChild(apRow('側欄', ptBox,'側欄頂端多一個「全部｜待處理」切換。「待處理」列出等你回覆和執行中的 session。看過的積木會保留，按 bye 才會離開；要找其他閒置的 session，切回「全部」。'))
     body.appendChild(apRow('燈號', lsLab, 'agent-deck 的網頁版不會記錄「已讀」，session 回完話就一直是黃燈。開啟時，視窗有焦點、停留在該 session 約 1.5 秒就算看過，改顯示成灰燈（側邊欄、標題列、Fleet 計數）；它再次執行或有新的提示才會回到黃燈。只改顯示，不會寫回 agent-deck；agent-deck 自己的通知與 TUI 仍會把它當作等待中。遠端 session 也採同樣規則。'))
     var fpLab = el('label', 'adk-ap-check')
     var fpCb = el('input')
@@ -4306,8 +4365,8 @@
   }, true)
 
   // ------------------------------------------------------------------ once per new version: what changed
-  var NEWS = '側欄多了「待處理」分頁：只放等你回覆和執行中的 session，回完的像積木一樣落下，讀完就消失；' +
-    '看過的 session 不再一直亮黃燈；Ctrl+Z 不會再把 Claude Code 暫停；Alt+點 可以把行內程式碼貼進輸入列。'
+  var NEWS = '「待處理」的積木看過後會繼續留著，按積木上的 bye 才會笑著離開；' +
+    '同一個 session 再有新回覆時，積木會再出現。'
   function versionNews() {
     if (VERSION === 'dev') return
     var seen = lsGet('adk.seenVersion', '')
