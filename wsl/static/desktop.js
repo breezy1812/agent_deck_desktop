@@ -404,7 +404,7 @@
   function updateSeen() {
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
     var changed = false
-    var onScreen = document.visibilityState === 'visible'      // a minimized window has not shown anything
+    var onScreen = winFocused()                                 // a minimized / unfocused window has not shown anything
     var now = Date.now()
     rs.forEach(function (r) {
       var present = {}
@@ -444,6 +444,128 @@
     try { seen = JSON.parse(e.newValue || '{}') || {} } catch (err) { seen = {} }
     renderRemotes(); if (remoteView) updateRemoteView()
   })
+
+  // The same idea for the LOCAL sessions. agent-deck's web view never records "seen" for a visit, so a finished local
+  // session stayed yellow after it had been read. A waiting local session counts as seen once it has been the open
+  // session of a focused window for a moment; it is drawn idle (sidebar dot, header chip, Fleet counters) until it
+  // leaves "waiting" or its latest prompt changes. Display only, and only where agent-deck's own markup shows it.
+  var LSEEN_KEY = 'adk.localSeen'
+  var lseen = {}
+  try { lseen = JSON.parse(lsGet(LSEEN_KEY, '{}')) || {} } catch (e) { lseen = {} }
+  var SEEN_DWELL = 1500
+  var viewSince = { id: '', at: 0 }
+  function seenOn() { return !AP || AP.load().localSeen !== false }
+  function winFocused() { return document.visibilityState === 'visible' && document.hasFocus() }
+  // "Something happened since it was seen" is last_activity_at, which only the CLI (via the proxy's /__adk/chat/sessions)
+  // has: /api/menu has no such field, and its latestPrompt comes and goes. Without it nothing is marked as seen.
+  var lastAct = {}
+  function lAct(s) { return (s && lastAct[s.id]) || '' }
+  function loadLastAct() {
+    if (!seenOn() || document.visibilityState !== 'visible') return
+    fetch('/__adk/chat/sessions', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) {
+        if (!d || !Array.isArray(d.sessions)) return
+        var m = {}
+        d.sessions.forEach(function (x) { if (x && x.id && x.last) m[x.id] = String(x.last) })
+        lastAct = m
+        if (updateLocalSeen()) applyLocalSeen()
+      })
+      .catch(function () { /* keep the last values */ })
+  }
+  loadLastAct()
+  setInterval(loadLastAct, 10000)
+  window.addEventListener('focus', loadLastAct)
+  function effLocal(s) {
+    var st = (s && s.status) || 'idle'
+    return st === 'waiting' && seenOn() && lseen[s.id] ? 'idle' : st
+  }
+  function updateLocalSeen() {
+    var changed = false, now = Date.now(), byId = {}
+    localSessions.forEach(function (s) {
+      byId[s.id] = s
+      if (s.status !== 'waiting') { if (lseen[s.id]) { delete lseen[s.id]; changed = true } return }
+      if (lseen[s.id] && lAct(s) && lseen[s.id].act !== lAct(s)) { delete lseen[s.id]; changed = true }
+    })
+    var id = remoteView ? '' : curSessionId()
+    var s = id && byId[id]
+    if (s && s.status === 'waiting' && !lseen[id] && lAct(s) && winFocused()) {
+      if (viewSince.id !== id) viewSince = { id: id, at: now }
+      else if (now - viewSince.at >= SEEN_DWELL) { lseen[id] = { at: now, act: lAct(s) }; changed = true }
+    } else if (!s || !winFocused()) viewSince = { id: '', at: 0 }
+    if (localSessions.length) {
+      Object.keys(lseen).forEach(function (k) {
+        if (!byId[k] || now - ((lseen[k] && lseen[k].at) || 0) > 30 * 86400000) { delete lseen[k]; changed = true }
+      })
+    }
+    if (changed) lsSet(LSEEN_KEY, JSON.stringify(lseen))
+    return changed
+  }
+  // set a number the page rendered, remembering the page's own value so a re-render is not mistaken for ours
+  function fleetRaw(node) {
+    if (!node) return NaN
+    var shown = node.getAttribute('data-adk-shown')
+    return (shown !== null && node.textContent === shown) ? parseInt(node.getAttribute('data-adk-raw'), 10) : parseInt(node.textContent, 10)
+  }
+  function fleetNum(node, delta) {
+    var raw = fleetRaw(node)
+    if (isNaN(raw)) return
+    var out = String(Math.max(0, raw + delta))
+    if (delta === 0) {
+      node.removeAttribute('data-adk-shown'); node.removeAttribute('data-adk-raw')
+      if (node.textContent !== String(raw)) node.textContent = String(raw)
+      return
+    }
+    node.setAttribute('data-adk-raw', String(raw)); node.setAttribute('data-adk-shown', out)
+    if (node.textContent !== out) node.textContent = out
+  }
+  function applyLocalSeen() {
+    var on = seenOn(), byId = {}, n = 0, nr = 0, lw = 0
+    localSessions.forEach(function (s) {
+      byId[s.id] = s
+      if (s.status === 'waiting') { lw++; if (on && lseen[s.id]) n++ }
+    })
+    if (on) {
+      var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
+      rs.forEach(function (r) {
+        liveSessions(r).forEach(function (s) { if (s.status === 'waiting' && seen[r.name + '/' + s.id]) nr++ })
+      })
+    }
+    var setCls = function (node, from, want) {
+      if (!node || from === want) return
+      node.classList.remove(from); node.classList.add(want)
+    }
+    var dots = document.querySelectorAll('.sidebar .sess:not(.adk-rsess)[data-row-key^="s:"] .titleline > .dot')
+    Array.prototype.forEach.call(dots, function (d) {
+      var row = d.closest('.sess'), s = row && byId[row.getAttribute('data-row-key').slice(2)]
+      if (!s || s.status !== 'waiting') return
+      var cur = d.classList.contains('waiting') ? 'waiting' : d.classList.contains('idle') ? 'idle' : ''
+      if (cur) setCls(d, cur, effLocal(s))
+    })
+    var chip = document.querySelector('.work-head .status-chip')
+    var cs = !remoteView && byId[curSessionId()]
+    if (chip && cs && cs.status === 'waiting') {
+      var cc = chip.classList.contains('waiting') ? 'waiting' : chip.classList.contains('idle') ? 'idle' : ''
+      var want = effLocal(cs)
+      if (cc && cc !== want) {
+        setCls(chip, cc, want)
+        if (chip.lastChild && chip.lastChild.nodeType === 3) chip.lastChild.nodeValue = want
+      }
+    }
+    // the Fleet counters sometimes count the remote sessions too (more waiting than the local list has): then
+    // the remote ones that were seen come off as well
+    var wNode = document.querySelector('.fleet-stats [data-testid="fleet-stat-waiting"] .num')
+    var drop = n + (fleetRaw(wNode) > lw ? nr : 0)
+    fleetNum(wNode, -drop)
+    fleetNum(document.querySelector('.fleet-stats [data-testid="fleet-stat-idle"] .num'), drop)
+  }
+  function tickLocalSeen() {
+    var a = false, b = false
+    if (winFocused()) { a = updateLocalSeen(); b = updateSeen() }
+    if (a || b) { applyLocalSeen(); if (b) { renderRemotes(); if (remoteView) updateRemoteView() } }
+  }
+  setInterval(tickLocalSeen, 1000)
+  window.addEventListener('blur', function () { viewSince = { id: '', at: 0 } })
 
   function loadRemotes() {
     clearTimeout(remotes.timer)
@@ -1336,6 +1458,7 @@
 
   function scanRemotes() {
     syncIdleStop()
+    applyLocalSeen()
     var list = document.querySelector('.sidebar .side-list')
     if (list && remotes.data) {
       var sec = list.querySelector(':scope > .adk-remotes')
@@ -1389,6 +1512,7 @@
         if (!d || !Array.isArray(d.items)) return
         localSessions = d.items.filter(function (it) { return it && it.type === 'session' && it.session }).map(function (it) { return it.session })
         if (sw.open) refreshSwitcherStatus()
+        updateLocalSeen(); applyLocalSeen()
       })
       .catch(function () { /* keep the last list */ })
   }
@@ -1396,7 +1520,7 @@
   function allEntries() {
     var list = []
     localSessions.forEach(function (s) {
-      list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: s.status || 'idle',
+      list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: effLocal(s),
         tool: s.tool || '', group: s.groupPath || '', where: '本機' })
     })
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
@@ -2797,6 +2921,14 @@
     usLab.appendChild(usCb)
     usLab.appendChild(document.createTextNode(' 顯示 Claude／Codex 訂閱用量'))
     body.appendChild(apRow('狀態列', usLab))
+    var lsLab = el('label', 'adk-ap-check')
+    var lsCb = el('input')
+    lsCb.type = 'checkbox'
+    lsCb.checked = o.localSeen
+    lsCb.addEventListener('change', function () { apSet('localSeen', lsCb.checked, true); setTimeout(applyLocalSeen, 0) })
+    lsLab.appendChild(lsCb)
+    lsLab.appendChild(document.createTextNode(' 看過的 session 不再亮黃燈（本機）'))
+    body.appendChild(apRow('燈號', lsLab, 'agent-deck 的網頁版不會記錄「已讀」，session 回完話就一直是黃燈。開啟時，視窗有焦點、停留在該 session 約 1.5 秒就算看過，改顯示成灰燈（側邊欄、標題列、Fleet 計數）；它再次執行或有新的提示才會回到黃燈。只改顯示，不會寫回 agent-deck；agent-deck 自己的通知與 TUI 仍會把它當作等待中。遠端 session 也採同樣規則。'))
     var fpLab = el('label', 'adk-ap-check')
     var fpCb = el('input')
     fpCb.type = 'checkbox'
