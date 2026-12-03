@@ -558,6 +558,7 @@
     var drop = n + (fleetRaw(wNode) > lw ? nr : 0)
     fleetNum(wNode, -drop)
     fleetNum(document.querySelector('.fleet-stats [data-testid="fleet-stat-idle"] .num'), drop)
+    renderPend()
   }
   function tickLocalSeen() {
     var a = false, b = false
@@ -1668,6 +1669,108 @@
     if (it.key === cur) { toast('只有目前這個 session 在等待回覆'); return }
     toast('→ ' + it.title + '（' + it.where + '）')
     goTo(it)
+  }
+
+  // ------------------------------------------------------------------ 待處理: a second sidebar tab
+  // "全部" is agent-deck's own list (left alone, only hidden while 待處理 is shown). 待處理 holds just the sessions
+  // that need attention: the ones waiting for you (oldest at the bottom) and, above them, the ones still running.
+  // Idle sessions are not listed; to wake one, go back to 全部. "Waiting" is the same as everywhere else here:
+  // a session that was seen (see the local / remote "seen" above) counts as idle and leaves the list.
+  var PEND_TAB_KEY = 'adk.sideTab'
+  var pend = { tab: lsGet(PEND_TAB_KEY, 'all') === 'pend' ? 'pend' : 'all', els: {}, gh: {}, first: {}, sig: '', n: 0, tabs: null, panel: null }
+  function pendOn() { return !AP || AP.load().pendTab !== false }
+  function entryAt(e) {
+    var raw = e.kind === 'remote' ? ((findRemote(e.name, e.id) || {}).session || {}).last_activity_at : lastAct[e.id]
+    var t = raw ? Date.parse(raw) : NaN
+    if (isNaN(t)) t = pend.first[e.key] || (pend.first[e.key] = Date.now())     // not told: when this window first saw it
+    return t
+  }
+  function pendEntries() {
+    var es = allEntries().filter(function (e) { return e.status === 'waiting' || e.status === 'running' })
+    es.forEach(function (e) { e.at = e.status === 'waiting' ? entryAt(e) : 0 })
+    return es
+  }
+  function setTab(t) {
+    pend.tab = t === 'pend' ? 'pend' : 'all'
+    lsSet(PEND_TAB_KEY, pend.tab)
+    pend.sig = ''
+    renderPend()
+  }
+  function ensurePend() {
+    var sb = document.querySelector('.sidebar'), head = sb && sb.querySelector(':scope > .side-head')
+    if (!pendOn() || !sb || !head) {
+      root.classList.remove('adk-pend-on')
+      if (pend.tabs) { pend.tabs.remove(); pend.tabs = null }
+      if (pend.panel) { pend.panel.remove(); pend.panel = null; pend.els = {}; pend.gh = {}; pend.sig = '' }
+      return false
+    }
+    if (!pend.tabs || !pend.tabs.isConnected) {
+      var tabs = el('div', 'adk-tabs')
+      tabs.setAttribute('role', 'tablist')
+      ;[['all', '全部'], ['pend', '待處理']].forEach(function (d) {
+        var b = el('button', 'adk-tab', d[1])
+        b.type = 'button'; b.setAttribute('role', 'tab'); b.setAttribute('data-t', d[0])
+        if (d[0] === 'pend') b.appendChild(el('span', 'adk-badge', '0'))
+        b.addEventListener('click', function () { setTab(d[0]) })
+        tabs.appendChild(b)
+      })
+      head.after(tabs); pend.tabs = tabs
+    }
+    if (!pend.panel || !pend.panel.isConnected) {
+      var p = el('div', 'adk-pend')
+      p.appendChild(el('div', 'adk-air')); p.appendChild(el('div', 'adk-pp'))
+      var em = el('div', 'adk-pempty'), go = el('button', '', '到「全部」找別的')
+      go.type = 'button'; go.addEventListener('click', function () { setTab('all') })
+      em.appendChild(el('span', '', '沒有等你的 session')); em.appendChild(go); p.appendChild(em)
+      sb.appendChild(p); pend.panel = p; pend.els = {}; pend.gh = {}; pend.sig = ''
+    }
+    root.classList.toggle('adk-pend-on', pend.tab === 'pend')
+    Array.prototype.forEach.call(pend.tabs.children, function (b) { b.setAttribute('aria-selected', String(b.getAttribute('data-t') === pend.tab)) })
+    return true
+  }
+  function renderPend() {
+    if (!ensurePend()) return
+    var es = pendEntries(), w = es.filter(function (e) { return e.status === 'waiting' }), run = es.filter(function (e) { return e.status === 'running' })
+    var badge = pend.tabs.querySelector('.adk-badge')
+    if (badge && badge.textContent !== String(w.length)) {
+      badge.textContent = String(w.length)
+      badge.classList.toggle('on', w.length > 0)
+      if (w.length > pend.n) { badge.classList.remove('bump'); void badge.offsetWidth; badge.classList.add('bump') }
+    }
+    pend.n = w.length
+    w.sort(function (a, b) { return a.at - b.at })
+    run.sort(function (a, b) { return a.title.localeCompare(b.title) })
+    var sig = w.map(function (e) { return e.key + '|' + e.title }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title }).join(',')
+    if (sig === pend.sig) return
+    pend.sig = sig
+    var pile = pend.panel.querySelector('.adk-pp'), air = pend.panel.querySelector('.adk-air')
+    var sync = function (box, map, list, make) {
+      var keep = {}
+      list.forEach(function (e, i) {
+        keep[e.key] = true
+        var n = map[e.key]
+        if (!n) { n = make(e); map[e.key] = n }
+        n._e = e
+        n.querySelector('.adk-nm').textContent = e.title
+        var meta = n.querySelector('.adk-meta')
+        if (meta && !n.classList.contains('adk-pg')) meta.textContent = [e.tool, e.where === '本機' ? '' : e.where].filter(Boolean).join(' · ')
+        if (box.children[i] !== n) box.insertBefore(n, box.children[i] || null)
+      })
+      Object.keys(map).forEach(function (k) { if (!keep[k]) { map[k].remove(); delete map[k] } })
+    }
+    sync(pile, pend.els, w, function (e) {
+      var b = el('button', 'adk-pb')
+      b.type = 'button'
+      b.appendChild(el('span', 'adk-nm')); b.appendChild(el('span', 'adk-meta'))
+      b.addEventListener('click', function () { goTo(b._e) })
+      return b
+    })
+    sync(air, pend.gh, run, function () {
+      var g = el('div', 'adk-pg')
+      g.appendChild(el('span', 'adk-nm')); g.appendChild(el('span', 'adk-meta', '執行中'))
+      return g
+    })
+    pend.panel.classList.toggle('adk-empty', !w.length && !run.length)
   }
 
   function setView(mode) {
@@ -2928,6 +3031,14 @@
     lsCb.addEventListener('change', function () { apSet('localSeen', lsCb.checked, true); setTimeout(applyLocalSeen, 0) })
     lsLab.appendChild(lsCb)
     lsLab.appendChild(document.createTextNode(' 看過的 session 不再亮黃燈（本機）'))
+    var ptLab = el('label', 'adk-ap-check')
+    var ptCb = el('input')
+    ptCb.type = 'checkbox'
+    ptCb.checked = o.pendTab
+    ptCb.addEventListener('change', function () { apSet('pendTab', ptCb.checked, true); setTimeout(renderPend, 0) })
+    ptLab.appendChild(ptCb)
+    ptLab.appendChild(document.createTextNode(' 側欄加一個「待處理」分頁'))
+    body.appendChild(apRow('側欄', ptLab, '側欄頂端多一個「全部｜待處理」切換。「待處理」只列出等你回覆（最早回完的在最下面）和執行中的 session，閒置的不出現；要找閒置的 session，切回「全部」。看過的 session 會自動離開清單。'))
     body.appendChild(apRow('燈號', lsLab, 'agent-deck 的網頁版不會記錄「已讀」，session 回完話就一直是黃燈。開啟時，視窗有焦點、停留在該 session 約 1.5 秒就算看過，改顯示成灰燈（側邊欄、標題列、Fleet 計數）；它再次執行或有新的提示才會回到黃燈。只改顯示，不會寫回 agent-deck；agent-deck 自己的通知與 TUI 仍會把它當作等待中。遠端 session 也採同樣規則。'))
     var fpLab = el('label', 'adk-ap-check')
     var fpCb = el('input')

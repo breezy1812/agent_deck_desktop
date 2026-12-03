@@ -666,3 +666,28 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 .adk-newdlg-btns .adk-rv-btn { padding: 4px 14px; border: 1px solid var(--border, #444); border-radius: 4px; background: var(--panel, #222); color: var(--text, #ccc); cursor: pointer; }
 .adk-newdlg-btns .adk-rv-btn:disabled { opacity: .5; cursor: default; }
 .adk-newdlg-btns .adk-newdlg-ok { border-color: var(--accent, #7aa2f7); color: var(--text-hi, #fff); }
+
+/* ---------- 待處理: a second sidebar tab (the list below "全部" is agent-deck's own, only hidden) ---------- */
+.adk-tabs { display: flex; flex: none; border-bottom: 1px solid var(--border); }
+.adk-tab { flex: 1; padding: 8px 6px; background: transparent; border: 0; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+.adk-tab:hover { color: var(--text); }
+.adk-tab[aria-selected="true"] { color: var(--text-hi, var(--text)); box-shadow: inset 0 -2px 0 var(--accent); }
+.adk-badge { display: inline-block; min-width: 18px; margin-left: 6px; padding: 0 5px; border-radius: 9px; background: var(--adk-chip); font-size: 11px; line-height: 18px; }
+.adk-badge.on { background: var(--adk-yellow); color: #1b1300; }
+.adk-badge.bump { animation: adk-bump .4s cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes adk-bump { 40% { transform: scale(1.35); } }
+.adk-pend { display: none; flex: 1; min-height: 0; flex-direction: column; position: relative; }
+.adk-pend-on .sidebar > .side-filter, .adk-pend-on .sidebar > .side-list { display: none; }
+.adk-pend-on .sidebar > .adk-pend { display: flex; }
+.adk-air { flex: none; padding: 8px 10px 0; display: flex; flex-direction: column; gap: 5px; }
+.adk-pp { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 10px; display: flex; flex-direction: column-reverse; gap: 6px; }
+.adk-pb, .adk-pg { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border-radius: 8px; font: inherit; font-size: 12px; text-align: left; }
+.adk-pb { flex: none; background: var(--card, var(--panel)); border: 1px solid var(--border); color: var(--text); cursor: pointer; }
+.adk-pb:hover { border-color: var(--accent); }
+.adk-pg { border: 1px dashed var(--border-hi, var(--border)); color: var(--muted); }
+.adk-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adk-meta { font-size: 10.5px; color: var(--muted); }
+.adk-pempty { position: absolute; inset: 0; display: none; place-content: center; justify-items: center; gap: 10px; text-align: center; color: var(--muted); font-size: 12.5px; padding: 0 24px; }
+.adk-pempty button { font: inherit; font-size: 12px; color: var(--accent); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+.adk-pend.adk-empty .adk-pempty { display: grid; }
+@media (prefers-reduced-motion: reduce) { .adk-badge.bump { animation: none; } }

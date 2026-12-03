@@ -25,6 +25,7 @@
     termPick: true,       // Alt+click an inline-code span in a terminal pastes it into the input line
     pickColor: 153,       // the 256-colour palette index Claude Code draws inline code with
     blockSuspend: true,   // Ctrl+Z in a terminal is swallowed (it would suspend Claude Code to the shell's background)
+    pendTab: true,        // the sidebar gets a second tab, 待處理, with only the sessions that need you
     localSeen: true,      // a waiting local session that was read in this window is drawn idle (agent-deck's web view never records it)
     fastPaste: true,      // Ctrl+V in a terminal pastes the clipboard text (not a raw Ctrl+V for the program to handle)
   }
@@ -94,6 +95,7 @@
     o.fastPaste = o.fastPaste !== false
     o.blockSuspend = o.blockSuspend !== false
     o.localSeen = o.localSeen !== false
+    o.pendTab = o.pendTab !== false
     o.termPick = o.termPick !== false
     o.pickColor = (typeof o.pickColor === 'number' && o.pickColor >= 0 && o.pickColor <= 255 && o.pickColor % 1 === 0) ? o.pickColor : 153
     o.uiFontCustom = cleanFont(o.uiFontCustom)
