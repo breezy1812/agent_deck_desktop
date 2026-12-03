@@ -1690,6 +1690,55 @@
     es.forEach(function (e) { e.at = e.status === 'waiting' ? entryAt(e) : 0 })
     return es
   }
+  // The look: soft clay capsules with a dark face cut out of the body. Colours are the UI's own accents (yellow = waiting,
+  // teal = running and red = error stay free). The face (eyes, mouth) and the shape come from the session's name, so a
+  // session always looks the same. Faces are drawn in a 44 x 30 box with currentColor.
+  var CLAY_COLORS = ['var(--tn-blue, #7aa2f7)', 'var(--tn-purple, #bb9af7)', 'var(--tn-lime, #9ece6a)']
+  var CLAY_EYES = [[3.5, 5.4, 16], [4.2, 4.2, 15], [2.8, 6.2, 16.5], [3, 3, 14], [4.6, 5, 16]]
+  var CLAY_MOUTHS = ['smile', 'cat', 'dot', 'flat']
+  var CLAY_ST = ' fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.2"'
+  function clayEye(cx, cy, rx, ry) {
+    return '<ellipse cx="' + cx + '" cy="' + cy + '" rx="' + rx + '" ry="' + ry + '" fill="currentColor"/><circle cx="' + (cx - rx * .35) + '" cy="' + (cy - ry * .4) + '" r="' + Math.max(.9, rx * .34) + '" fill="#fff" opacity=".9"/>'
+  }
+  function clayHash(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h }
+  function clayRng(seed) { return function () { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 } }
+  function clayPersona(key) {
+    var r = clayRng(clayHash(key) || 1), E = CLAY_EYES[Math.floor(r() * CLAY_EYES.length)], px = function (a, b) { return (a + r() * b).toFixed(0) + 'px' }
+    return { rx: E[0], ry: E[1], gap: E[2], mouth: CLAY_MOUTHS[Math.floor(r() * CLAY_MOUTHS.length)],
+      rad: px(12, 7) + ' ' + px(13, 7) + ' ' + px(12, 7) + ' ' + px(13, 7) + ' / ' + px(13, 6) + ' ' + px(12, 6) + ' ' + px(14, 6) + ' ' + px(12, 6),
+      v: r().toFixed(2), rot: ((r() - .5) * 1.4).toFixed(2) + 'deg', inset: Math.round(r() * 22) + 'px', al: r() < .5 ? 'flex-start' : 'flex-end' }
+  }
+  function clayFace(kind, p) {
+    var a = 22 - p.gap, b = 22 + p.gap, cy = 13, rx = p.rx, ry = p.ry, ST = CLAY_ST
+    var M = { smile: '<path d="M19 23 Q22 25.6 25 23"' + ST + '/>', cat: '<path d="M18.5 22.5 Q20.3 25.3 22 22.8 Q23.7 25.3 25.5 22.5"' + ST + ' stroke-width="1.9"/>',
+      dot: '<circle cx="22" cy="23.6" r="1.6" fill="currentColor"/>', flat: '<path d="M19.5 23.5 H24.5"' + ST + '/>' }[p.mouth]
+    var L = function (inner) { return '<g class="adk-look">' + inner + '</g>' }
+    switch (kind) {
+      case 'attentive': return L('<g class="adk-eyes">' + clayEye(a, cy, rx, ry) + clayEye(b, cy, rx, ry) + '</g>' + M)
+      case 'thinking': return L('<g class="adk-eyes">' + clayEye(a, 12, rx * .85, ry * .8) + clayEye(b, 12, rx * .85, ry * .8) + '</g><path d="M' + (b - 4.5) + ' 5.6 Q' + b + ' 3 ' + (b + 5) + ' 5.8"' + ST + ' stroke-width="1.8"/><path d="M19 23 H25"' + ST + '/>')
+      case 'sleepy': return L('<path d="M' + (a - 4) + ' 14 H' + (a + 4) + ' a4 3.6 0 0 1 -8 0 Z" fill="currentColor"/><path d="M' + (b - 4) + ' 14 H' + (b + 4) + ' a4 3.6 0 0 1 -8 0 Z" fill="currentColor"/><path d="M19.5 24 H24.5"' + ST + '/><text class="adk-z" x="36" y="9">z</text>')
+      case 'asleep': return L('<path d="M' + (a - 4.5) + ' 15 Q' + a + ' 20 ' + (a + 4.5) + ' 15"' + ST + '/><path d="M' + (b - 4.5) + ' 15 Q' + b + ' 20 ' + (b + 4.5) + ' 15"' + ST + '/><circle cx="22" cy="24" r="1.7" fill="currentColor"/><text class="adk-z" x="35" y="10">z</text><text class="adk-z" x="30" y="5" style="animation-delay:.8s">z</text>')
+    }
+    return ''
+  }
+  function clayEl(kind, p) {
+    var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    s.setAttribute('class', 'adk-face'); s.setAttribute('viewBox', '0 0 44 30'); s.setAttribute('aria-hidden', 'true')
+    s.p = p; setClayFace(s, kind); return s
+  }
+  function setClayFace(svg, kind) { if (svg.getAttribute('data-k') === kind) return; svg.setAttribute('data-k', kind); svg.innerHTML = clayFace(kind, svg.p) }
+  // waiting longer = sleepier: awake, then drowsy, then asleep (30 minutes in all)
+  var PEND_LIFE = 30 * 60 * 1000
+  function clayKind(e) { var age = (Date.now() - e.at) / PEND_LIFE; return age > .66 ? 'asleep' : age > .36 ? 'sleepy' : 'attentive' }
+  function clayColor(e) { return CLAY_COLORS[clayHash(e.where + '/' + (e.group || '')) % CLAY_COLORS.length] }
+  setInterval(function () {
+    if (!pend.panel) return
+    Object.keys(pend.els).forEach(function (k) {
+      var b = pend.els[k]; if (!b._e) return
+      var kind = clayKind(b._e); setClayFace(b.fc, kind); b.classList.toggle('adk-asleep', kind === 'asleep')
+    })
+  }, 15000)
+
   function setTab(t) {
     pend.tab = t === 'pend' ? 'pend' : 'all'
     lsSet(PEND_TAB_KEY, pend.tab)
@@ -1759,14 +1808,20 @@
       Object.keys(map).forEach(function (k) { if (!keep[k]) { map[k].remove(); delete map[k] } })
     }
     sync(pile, pend.els, w, function (e) {
-      var b = el('button', 'adk-pb')
+      var b = el('button', 'adk-pb'), p = clayPersona(e.where + '/' + e.title), t = el('span', 'adk-tilt')
       b.type = 'button'
-      b.appendChild(el('span', 'adk-nm')); b.appendChild(el('span', 'adk-meta'))
+      b.style.setProperty('--c', clayColor(e)); b.style.setProperty('--v', p.v); b.style.setProperty('--rad', p.rad)
+      b.style.setProperty('--rot', p.rot); b.style.setProperty('--inset', p.inset); b.style.alignSelf = p.al
+      b.fc = clayEl(clayKind(e), p)
+      t.appendChild(b.fc); t.appendChild(el('span', 'adk-nm')); t.appendChild(el('span', 'adk-meta'))
+      b.appendChild(t)
+      b.classList.toggle('adk-asleep', b.fc.getAttribute('data-k') === 'asleep')
       b.addEventListener('click', function () { goTo(b._e) })
       return b
     })
-    sync(air, pend.gh, run, function () {
+    sync(air, pend.gh, run, function (e) {
       var g = el('div', 'adk-pg')
+      g.appendChild(clayEl('thinking', clayPersona(e.where + '/' + e.title)))
       g.appendChild(el('span', 'adk-nm')); g.appendChild(el('span', 'adk-meta', '執行中'))
       return g
     })
