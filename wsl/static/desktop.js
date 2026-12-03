@@ -4306,8 +4306,8 @@
   }, true)
 
   // ------------------------------------------------------------------ once per new version: what changed
-  var NEWS = '額度數字不會再卡在舊資料；對話搜尋一次查所有機器，關掉就停止；成品面板跟著切換的 session；' +
-    'Alt+K 在終端機裡也能開指令面板（可搜尋對話、開遠端 session）；Alt+M 會抓對話裡的表格；淺色主題更清楚。'
+  var NEWS = '側欄多了「待處理」分頁：只放等你回覆和執行中的 session，回完的像積木一樣落下，讀完就消失；' +
+    '看過的 session 不再一直亮黃燈；Ctrl+Z 不會再把 Claude Code 暫停；Alt+點 可以把行內程式碼貼進輸入列。'
   function versionNews() {
     if (VERSION === 'dev') return
     var seen = lsGet('adk.seenVersion', '')
