@@ -700,3 +700,28 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 .adk-pempty button { font: inherit; font-size: 12px; color: var(--accent); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
 .adk-pend.adk-empty .adk-pempty { display: grid; }
 @media (prefers-reduced-motion: reduce) { .adk-badge.bump { animation: none; } }
+
+/* ---------- 待處理: motion ---------- */
+.adk-tilt { transform: perspective(260px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform .35s cubic-bezier(.34, 1.56, .64, 1); }
+.adk-look { transform: translate(calc(var(--fx, 0) * 1px), calc(var(--fy, 0) * 1px)); transition: transform .3s cubic-bezier(.34, 1.56, .64, 1); }
+.adk-pg .adk-look { animation: adk-think 3.4s ease-in-out infinite; }
+@keyframes adk-think { 0%, 100% { transform: translate(0, -1px); } 30% { transform: translate(-2px, -2px); } 65% { transform: translate(2px, -1px); } }
+.adk-eyes { transform-box: fill-box; transform-origin: 50% 55%; animation: adk-blink 4.6s infinite; }
+.adk-pb:nth-child(3n) .adk-eyes { animation-delay: -1.3s; }
+.adk-pb:nth-child(3n+1) .adk-eyes { animation-delay: -2.6s; }
+.adk-pb:nth-child(3n+2) .adk-eyes { animation-delay: -3.9s; }
+@keyframes adk-blink { 0%, 90%, 100% { transform: scaleY(1); } 94% { transform: scaleY(.08); } }
+.adk-z { animation: adk-zz 2.6s ease-in-out infinite; }
+@keyframes adk-zz { 0%, 100% { transform: translateY(0); opacity: .2; } 50% { transform: translateY(-3px); opacity: .7; } }
+.adk-pb.adk-asleep .adk-tilt { animation: adk-breathe 3.4s ease-in-out infinite; }
+@keyframes adk-breathe { 50% { transform: perspective(260px) scale(1.012, .97); } }
+.adk-fill { position: absolute; inset: 0; width: 0; border-radius: inherit; background: rgba(255, 255, 255, .34); pointer-events: none; }
+.adk-fill.go { width: 100%; transition: width 1.5s linear; }
+.adk-star { position: absolute; width: 14px; height: 14px; margin: -7px; pointer-events: none; fill: color-mix(in srgb, var(--c) 35%, #fff); stroke: color-mix(in srgb, var(--c) 65%, #1a1b26); stroke-width: 1.2; }
+.adk-more { position: absolute; left: 50%; transform: translateX(-50%); z-index: 2; padding: 3px 12px; border-radius: 12px; border: 1px solid var(--border-hi, var(--border)); background: var(--panel); color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; box-shadow: 0 4px 10px rgba(0, 0, 0, .35); }
+.adk-more:hover { color: var(--text); border-color: var(--accent); }
+.adk-more[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .adk-eyes, .adk-z, .adk-pg .adk-look, .adk-pb.adk-asleep .adk-tilt { animation: none !important; }
+  .adk-tilt, .adk-look, .adk-fill.go { transition: none; }
+}

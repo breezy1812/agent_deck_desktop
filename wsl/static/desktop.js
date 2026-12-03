@@ -1713,11 +1713,19 @@
     var M = { smile: '<path d="M19 23 Q22 25.6 25 23"' + ST + '/>', cat: '<path d="M18.5 22.5 Q20.3 25.3 22 22.8 Q23.7 25.3 25.5 22.5"' + ST + ' stroke-width="1.9"/>',
       dot: '<circle cx="22" cy="23.6" r="1.6" fill="currentColor"/>', flat: '<path d="M19.5 23.5 H24.5"' + ST + '/>' }[p.mouth]
     var L = function (inner) { return '<g class="adk-look">' + inner + '</g>' }
+    var cheeks = '<ellipse cx="' + (a - 1) + '" cy="21.5" rx="3.2" ry="2" fill="#ff7d96" opacity=".55"/><ellipse cx="' + (b + 1) + '" cy="21.5" rx="3.2" ry="2" fill="#ff7d96" opacity=".55"/>'
+    var arc = function (cx, w) { return '<path d="M' + (cx - 4.5) + ' 16 Q' + cx + ' ' + (16 - w) + ' ' + (cx + 4.5) + ' 16"' + ST + ' stroke-width="2.5"/>' }
     switch (kind) {
       case 'attentive': return L('<g class="adk-eyes">' + clayEye(a, cy, rx, ry) + clayEye(b, cy, rx, ry) + '</g>' + M)
       case 'thinking': return L('<g class="adk-eyes">' + clayEye(a, 12, rx * .85, ry * .8) + clayEye(b, 12, rx * .85, ry * .8) + '</g><path d="M' + (b - 4.5) + ' 5.6 Q' + b + ' 3 ' + (b + 5) + ' 5.8"' + ST + ' stroke-width="1.8"/><path d="M19 23 H25"' + ST + '/>')
       case 'sleepy': return L('<path d="M' + (a - 4) + ' 14 H' + (a + 4) + ' a4 3.6 0 0 1 -8 0 Z" fill="currentColor"/><path d="M' + (b - 4) + ' 14 H' + (b + 4) + ' a4 3.6 0 0 1 -8 0 Z" fill="currentColor"/><path d="M19.5 24 H24.5"' + ST + '/><text class="adk-z" x="36" y="9">z</text>')
       case 'asleep': return L('<path d="M' + (a - 4.5) + ' 15 Q' + a + ' 20 ' + (a + 4.5) + ' 15"' + ST + '/><path d="M' + (b - 4.5) + ' 15 Q' + b + ' 20 ' + (b + 4.5) + ' 15"' + ST + '/><circle cx="22" cy="24" r="1.7" fill="currentColor"/><text class="adk-z" x="35" y="10">z</text><text class="adk-z" x="30" y="5" style="animation-delay:.8s">z</text>')
+      case 'surprised': return L('<g class="adk-eyes">' + clayEye(a, 13, rx + 1, ry * .95 + .5) + clayEye(b, 13, rx + 1, ry * .95 + .5) + '</g><ellipse cx="22" cy="24" rx="2.7" ry="3.4" fill="currentColor"/>')
+      case 'blush': return L('<g class="adk-eyes">' + clayEye(a, cy, rx, ry) + clayEye(b, cy, rx, ry) + '</g>' + M + cheeks)
+      case 'wink': return L(clayEye(a, cy, rx, ry) + '<path d="M' + (b - 4) + ' 15 Q' + b + ' 9.5 ' + (b + 4) + ' 15"' + ST + ' stroke-width="2.4"/>' + M)
+      case 'curious': return L(clayEye(a, cy, rx * .85, ry * .85) + clayEye(b, cy - 1, rx * 1.15, ry * 1.15) + '<path d="M' + (b - 4.5) + ' 4.4 Q' + b + ' 1.4 ' + (b + 4.5) + ' 4.2"' + ST + ' stroke-width="1.8"/><path d="M19.5 23.6 H24.5"' + ST + '/>')
+      case 'smile': return L(arc(a, 7) + arc(b, 7) + '<path d="M18 21.5 Q22 26.5 26 21.5"' + ST + '/>')
+      case 'happy': return L(arc(a, 8) + arc(b, 8) + '<path d="M16.5 21 Q22 29 27.5 21 Z" fill="currentColor"/>' + cheeks)
     }
     return ''
   }
@@ -1731,13 +1739,129 @@
   var PEND_LIFE = 30 * 60 * 1000
   function clayKind(e) { var age = (Date.now() - e.at) / PEND_LIFE; return age > .66 ? 'asleep' : age > .36 ? 'sleepy' : 'attentive' }
   function clayColor(e) { return CLAY_COLORS[clayHash(e.where + '/' + (e.group || '')) % CLAY_COLORS.length] }
+  // ---- motion: a drop with a squash, a happy hop out, a face that follows the pointer, small moods now and then.
+  // Everything here is skipped for reduced motion / the "動畫" setting; the timers idle while the window is not focused
+  // or the 待處理 tab is not shown.
+  function pendAnimOn() {
+    var reduce = false
+    try { reduce = matchMedia('(prefers-reduced-motion: reduce)').matches } catch (e) {}
+    return !reduce && (!AP || AP.load().pendAnim !== false)
+  }
+  function pAnim(node, frames, opt) { return (pendAnimOn() && node.animate) ? node.animate(frames, opt) : null }
+  function pendLive() { return pend.panel && pend.tab === 'pend' && winFocused() && pendAnimOn() }
+  function pendDrop(b, pile) {
+    var dist = Math.max(120, pile.clientHeight - 20)
+    var a = pAnim(b, [{ transform: 'translateY(-' + dist + 'px)', easing: 'cubic-bezier(.5,0,.9,.6)' }, { transform: 'none', offset: .58, easing: 'ease-out' },
+      { transform: 'scale(1.1,.78)', offset: .66, easing: 'ease-out' }, { transform: 'translateY(-9px) scale(.95,1.1)', offset: .8, easing: 'ease-in-out' },
+      { transform: 'scale(1.04,.96)', offset: .91, easing: 'ease-out' }, { transform: 'none' }], { duration: 680 })
+    if (!a) return
+    setClayFace(b.fc, 'surprised')
+    setTimeout(function () { if (b.isConnected) setClayFace(b.fc, clayKind(b._e)) }, 430)
+  }
+  function pendFlip(pile, fn) {
+    var before = new Map()
+    Array.prototype.forEach.call(pile.children, function (c) { before.set(c, c.getBoundingClientRect().top) })
+    fn()
+    Array.prototype.forEach.call(pile.children, function (c) {
+      if (!before.has(c)) return
+      var d = before.get(c) - c.getBoundingClientRect().top
+      if (d) pAnim(c, [{ transform: 'translateY(' + d + 'px)' }, { transform: 'none' }], { duration: 380, easing: 'cubic-bezier(.34,1.3,.64,1)' })
+    })
+  }
+  function pendStars(b) {
+    var w = b.getBoundingClientRect().width
+    for (var k = 0; k < 5; k++) {
+      var st = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      st.setAttribute('class', 'adk-star'); st.setAttribute('viewBox', '-8 -8 16 16')
+      st.innerHTML = '<path d="M0 -7 L2 -2 L7 0 L2 2 L0 7 L-2 2 L-7 0 L-2 -2 Z"/>'
+      st.style.left = (24 + k * (w - 48) / 4) + 'px'; st.style.top = '4px'
+      b.appendChild(st)
+      var dx = (Math.random() - .5) * 30, dy = -14 - Math.random() * 18
+      var a = st.animate([{ transform: 'translate(0,6px) scale(.2) rotate(0)', opacity: 0 }, { transform: 'translate(' + dx * .5 + 'px,' + dy * .6 + 'px) scale(1.1) rotate(90deg)', opacity: 1, offset: .4 },
+        { transform: 'translate(' + dx + 'px,' + dy + 'px) scale(.4) rotate(180deg)', opacity: 0 }], { duration: 650, delay: k * 40, easing: 'ease-out', fill: 'forwards' })
+      a.onfinish = (function (n) { return function () { n.remove() } })(st)
+    }
+  }
+  // happy = it was read (it went idle); otherwise (it ran again) it just fades
+  function pendLeave(n, pile, happy) {
+    n.classList.add('adk-leaving'); n.style.pointerEvents = 'none'
+    var done = function () { pendFlip(pile, function () { n.remove() }) }
+    if (!pendAnimOn()) { done(); return }
+    var fade = function () {
+      var a = pAnim(n, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(.85)' }], { duration: 220, easing: 'ease-in', fill: 'forwards' })
+      if (a) a.onfinish = done; else done()
+    }
+    if (happy) {
+      setClayFace(n.fc, 'happy'); pendStars(n)
+      pAnim(n, [{ transform: 'none' }, { transform: 'translateY(-12px) scale(.96,1.07)', offset: .35 }, { transform: 'scale(1.06,.93)', offset: .6 }, { transform: 'translateY(-5px)', offset: .8 }, { transform: 'none' }], { duration: 480, easing: 'ease-out' })
+      setTimeout(fade, 520)
+    } else fade()
+  }
+  function pendAim(b, dx, dy) {
+    var len = Math.hypot(dx, dy) || 1, k = Math.min(1, len / 120), t = b.firstChild
+    b.style.setProperty('--fx', (dx / len * k * 3).toFixed(2)); b.style.setProperty('--fy', (dy / len * k * 2.2).toFixed(2))
+    t.style.setProperty('--ry', (Math.max(-1, Math.min(1, dx / 220)) * 5).toFixed(1) + 'deg')
+    t.style.setProperty('--rx', (Math.max(-1, Math.min(1, -dy / 70)) * 7).toFixed(1) + 'deg')
+  }
+  var pendPtr = { raf: 0, x: 0, y: 0, at: 0 }
+  document.addEventListener('pointermove', function (e) {
+    if (!pendLive()) return
+    pendPtr.x = e.clientX; pendPtr.y = e.clientY; pendPtr.at = Date.now()
+    if (pendPtr.raf) return
+    pendPtr.raf = requestAnimationFrame(function () {
+      pendPtr.raf = 0
+      Object.keys(pend.els).forEach(function (k) { var b = pend.els[k], r = b.getBoundingClientRect(); pendAim(b, pendPtr.x - (r.left + 30), pendPtr.y - (r.top + r.height / 2)) })
+    })
+  })
+  setInterval(function () {            // nobody is pointing: glance around now and then
+    if (!pendLive() || Date.now() - pendPtr.at < 3000) return
+    Object.keys(pend.els).forEach(function (k) { if (Math.random() < .45) pendAim(pend.els[k], (Math.random() - .3) * 90, (Math.random() - .5) * 40) })
+  }, 2300)
+  var CLAY_QUIRKS = ['wink', 'curious', 'smile', 'blush']
+  setInterval(function () {            // a small mood now and then, only while wide awake
+    var now = Date.now()
+    Object.keys(pend.els).forEach(function (k) {
+      var b = pend.els[k]
+      if (!pendLive() || !b._e || b.hov || b.quirk || now < (b.nq || 0) || clayKind(b._e) !== 'attentive') return
+      b.nq = now + 2800 + Math.random() * 5200
+      var q = CLAY_QUIRKS[Math.floor(Math.random() * CLAY_QUIRKS.length)]
+      b.quirk = true; setClayFace(b.fc, q)
+      setTimeout(function () { b.quirk = false; if (b.isConnected && !b.hov && b._e) setClayFace(b.fc, clayKind(b._e)) }, q === 'wink' ? 650 : 1100 + Math.random() * 600)
+    })
+  }, 700)
+  // waiting longer = sleepier
   setInterval(function () {
     if (!pend.panel) return
     Object.keys(pend.els).forEach(function (k) {
-      var b = pend.els[k]; if (!b._e) return
+      var b = pend.els[k]; if (!b._e || b.hov || b.quirk) return
       var kind = clayKind(b._e); setClayFace(b.fc, kind); b.classList.toggle('adk-asleep', kind === 'asleep')
     })
   }, 15000)
+  document.addEventListener('pointerover', function (e) {       // pointing at one makes it smile
+    var b = e.target.closest && e.target.closest('.adk-pb')
+    if (!b || b.hov || !b._e || !pendAnimOn() || clayKind(b._e) === 'asleep') return
+    b.hov = true; setClayFace(b.fc, 'smile')
+  })
+  document.addEventListener('pointerout', function (e) {
+    var b = e.target.closest && e.target.closest('.adk-pb')
+    if (!b || !b.hov || (e.relatedTarget && b.contains(e.relatedTarget))) return
+    b.hov = false; if (b._e && b.isConnected) setClayFace(b.fc, clayKind(b._e))
+  })
+  // more waiting than fits: say how many are scrolled out of sight above
+  function pendMore() {
+    var panel = pend.panel; if (!panel) return
+    var pile = panel.querySelector('.adk-pp'), more = panel.querySelector('.adk-more'), top = pile.getBoundingClientRect().top, n = 0
+    Object.keys(pend.els).forEach(function (k) { if (pend.els[k].getBoundingClientRect().bottom <= top + 4) n++ })
+    if (!more) {
+      more = el('button', 'adk-more'); more.type = 'button'
+      more.addEventListener('click', function () { pile.scrollTo({ top: -1e6, behavior: 'smooth' }) })
+      panel.appendChild(more)
+      pile.addEventListener('scroll', pendMore)
+    }
+    more.hidden = n === 0
+    more.textContent = '↑ 還有 ' + n + ' 個'
+    more.style.top = (pile.offsetTop + 6) + 'px'
+  }
 
   function setTab(t) {
     pend.tab = t === 'pend' ? 'pend' : 'all'
@@ -1793,19 +1917,27 @@
     if (sig === pend.sig) return
     pend.sig = sig
     var pile = pend.panel.querySelector('.adk-pp'), air = pend.panel.querySelector('.adk-air')
-    var sync = function (box, map, list, make) {
+    var status = {}; allEntries().forEach(function (e) { status[e.key] = e.status })
+    var first = !pend.ready
+    var sync = function (box, map, list, make, isPile) {
       var keep = {}
       list.forEach(function (e, i) {
         keep[e.key] = true
-        var n = map[e.key]
-        if (!n) { n = make(e); map[e.key] = n }
+        var n = map[e.key], isNew = false
+        if (!n) { n = make(e); map[e.key] = n; isNew = true }
         n._e = e
         n.querySelector('.adk-nm').textContent = e.title
         var meta = n.querySelector('.adk-meta')
         if (meta && !n.classList.contains('adk-pg')) meta.textContent = [e.tool, e.where === '本機' ? '' : e.where].filter(Boolean).join(' · ')
-        if (box.children[i] !== n) box.insertBefore(n, box.children[i] || null)
+        var kids = Array.prototype.filter.call(box.children, function (c) { return !c.classList.contains('adk-leaving') })
+        if (kids[i] !== n) box.insertBefore(n, kids[i] || null)
+        if (isNew && isPile && !first) pendDrop(n, pile)
       })
-      Object.keys(map).forEach(function (k) { if (!keep[k]) { map[k].remove(); delete map[k] } })
+      Object.keys(map).forEach(function (k) {
+        if (keep[k]) return
+        var n = map[k]; delete map[k]
+        if (isPile) pendLeave(n, pile, status[k] === 'idle'); else n.remove()
+      })
     }
     sync(pile, pend.els, w, function (e) {
       var b = el('button', 'adk-pb'), p = clayPersona(e.where + '/' + e.title), t = el('span', 'adk-tilt')
@@ -1815,17 +1947,25 @@
       b.fc = clayEl(clayKind(e), p)
       t.appendChild(b.fc); t.appendChild(el('span', 'adk-nm')); t.appendChild(el('span', 'adk-meta'))
       b.appendChild(t)
+      var fill = el('span', 'adk-fill'); b.appendChild(fill)
       b.classList.toggle('adk-asleep', b.fc.getAttribute('data-k') === 'asleep')
-      b.addEventListener('click', function () { goTo(b._e) })
+      b.addEventListener('click', function () {
+        goTo(b._e)
+        if (!pendAnimOn()) return
+        fill.classList.remove('go'); void fill.offsetWidth; fill.classList.add('go')      // the 1.5 s it takes to count as seen
+        setTimeout(function () { fill.classList.remove('go') }, 1700)
+      })
       return b
-    })
+    }, true)
     sync(air, pend.gh, run, function (e) {
       var g = el('div', 'adk-pg')
       g.appendChild(clayEl('thinking', clayPersona(e.where + '/' + e.title)))
       g.appendChild(el('span', 'adk-nm')); g.appendChild(el('span', 'adk-meta', '執行中'))
       return g
-    })
+    }, false)
+    pend.ready = true
     pend.panel.classList.toggle('adk-empty', !w.length && !run.length)
+    pendMore()
   }
 
   function setView(mode) {
@@ -3093,7 +3233,16 @@
     ptCb.addEventListener('change', function () { apSet('pendTab', ptCb.checked, true); setTimeout(renderPend, 0) })
     ptLab.appendChild(ptCb)
     ptLab.appendChild(document.createTextNode(' 側欄加一個「待處理」分頁'))
-    body.appendChild(apRow('側欄', ptLab, '側欄頂端多一個「全部｜待處理」切換。「待處理」只列出等你回覆（最早回完的在最下面）和執行中的 session，閒置的不出現；要找閒置的 session，切回「全部」。看過的 session 會自動離開清單。'))
+    var paLab = el('label', 'adk-ap-check')
+    var paCb = el('input')
+    paCb.type = 'checkbox'
+    paCb.checked = o.pendAnim
+    paCb.addEventListener('change', function () { apSet('pendAnim', paCb.checked, true) })
+    paLab.appendChild(paCb)
+    paLab.appendChild(document.createTextNode(' 「待處理」的動畫與互動（落下、跳走、臉跟著游標）'))
+    var ptBox = el('div', 'adk-ap-checks')
+    ptBox.appendChild(ptLab); ptBox.appendChild(paLab)
+    body.appendChild(apRow('側欄', ptBox,'側欄頂端多一個「全部｜待處理」切換。「待處理」只列出等你回覆（最早回完的在最下面）和執行中的 session，閒置的不出現；要找閒置的 session，切回「全部」。看過的 session 會自動離開清單。'))
     body.appendChild(apRow('燈號', lsLab, 'agent-deck 的網頁版不會記錄「已讀」，session 回完話就一直是黃燈。開啟時，視窗有焦點、停留在該 session 約 1.5 秒就算看過，改顯示成灰燈（側邊欄、標題列、Fleet 計數）；它再次執行或有新的提示才會回到黃燈。只改顯示，不會寫回 agent-deck；agent-deck 自己的通知與 TUI 仍會把它當作等待中。遠端 session 也採同樣規則。'))
     var fpLab = el('label', 'adk-ap-check')
     var fpCb = el('input')
