@@ -679,7 +679,7 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 .adk-pend { display: none; flex: 1; min-height: 0; flex-direction: column; position: relative; }
 .adk-pend-on .sidebar > .side-filter, .adk-pend-on .sidebar > .side-list { display: none; }
 .adk-pend-on .sidebar > .adk-pend { display: flex; }
-.adk-air { flex: none; padding: 8px 10px 0; display: flex; flex-direction: column; gap: 5px; }
+.adk-air { flex: none; padding: 8px 10px 4px; display: flex; flex-direction: column; gap: 5px; }
 .adk-pp { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 10px 12px; display: flex; flex-direction: column-reverse; gap: 7px; scrollbar-width: thin; scrollbar-color: var(--muted-2, #565f89) transparent; }
 .adk-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adk-meta { font-size: 10.5px; color: var(--muted); }
@@ -694,7 +694,18 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 .adk-bye:hover { background: rgba(0, 0, 0, .25); }
 .adk-pb .adk-nm { font-size: 12.5px; font-weight: 500; }
 .adk-pb .adk-meta { color: inherit; padding: 1px 7px; border-radius: 9px; background: rgba(0, 0, 0, .09); }
-.adk-pg { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 12px 0 8px; border: 1.5px dashed color-mix(in srgb, var(--status-running, #73daca) 65%, transparent); border-radius: 13px; font-size: 11.5px; color: var(--muted); }
+/* thinking blocks: one vivid colour for all, clickable, flickering, with rippling edges */
+.adk-pg { --r: var(--status-running, #73daca); position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 38px; padding: 0 12px 0 8px; border: 1.5px solid color-mix(in srgb, var(--r) 85%, #fff); border-radius: 13px;
+  font-size: 12px; font-weight: 600; font-family: inherit; text-align: left; cursor: pointer; color: #07201b;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--r) 88%, #fff), color-mix(in srgb, var(--r) 70%, #0d3b33));
+  box-shadow: 0 0 12px 1px color-mix(in srgb, var(--r) 70%, transparent), inset 0 1px 2px rgba(255, 255, 255, .5);
+  animation: adk-flick calc(var(--dj, 1.3s) * 3.2) ease-in-out infinite var(--dl, 0s); }
+.adk-pg:hover { filter: brightness(1.12); }
+.adk-pg:focus-visible { outline: 2px solid var(--text-hi, var(--text)); outline-offset: 3px; }
+/* spectrum-like hair-lines burst from a short stretch of the edge now and then (drawn on this canvas from desktop.js) */
+.adk-spec { position: absolute; left: -11.5px; top: -11.5px; pointer-events: none; }
+.adk-pg .adk-meta { color: inherit; padding: 1px 7px; border-radius: 9px; background: rgba(0, 0, 0, .14); }
+@keyframes adk-flick { 0%, 42% { opacity: 1; box-shadow: 0 0 14px 2px color-mix(in srgb, var(--r) 75%, transparent), inset 0 1px 2px rgba(255, 255, 255, .5); } 52%, 92% { opacity: .86; box-shadow: 0 0 5px 0 color-mix(in srgb, var(--r) 30%, transparent), inset 0 1px 2px rgba(255, 255, 255, .5); } 100% { opacity: 1; box-shadow: 0 0 14px 2px color-mix(in srgb, var(--r) 75%, transparent), inset 0 1px 2px rgba(255, 255, 255, .5); } }
 .adk-face { display: block; width: 44px; height: 30px; flex: none; overflow: visible; }
 .adk-pg .adk-face { width: 36px; height: 24px; }
 .adk-z { font: 600 9px inherit; font-family: inherit; fill: currentColor; opacity: .55; }
@@ -722,6 +733,7 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
 .adk-more:hover { color: var(--text); border-color: var(--accent); }
 .adk-more[hidden] { display: none; }
 @media (prefers-reduced-motion: reduce) {
-  .adk-eyes, .adk-z, .adk-pg .adk-look, .adk-pb.adk-asleep .adk-tilt { animation: none !important; }
+  .adk-eyes, .adk-z, .adk-pg .adk-look, .adk-pb.adk-asleep .adk-tilt, .adk-pg { animation: none !important; }
+  .adk-spec { display: none; }
   .adk-tilt, .adk-look, .adk-fill.go { transition: none; }
 }

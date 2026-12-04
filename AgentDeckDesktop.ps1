@@ -229,7 +229,10 @@ function New-WslBundle {
     $files += , @('config.sh', $utf8.GetBytes((New-ConfigSh $Cfg $Token)))
     foreach ($pair in $files) {
         $b64 = ([Convert]::ToBase64String([byte[]]$pair[1], [Base64FormattingOptions]::InsertLineBreaks)).Replace("`r`n", "`n")
-        [void]$sb.Append('base64 -d > "$D/' + $pair[0] + '" <<' + "'__ADK_EOF__'`n" + $b64 + "`n__ADK_EOF__`n")
+        # Write to a temp name, then rename into place: a window that loads while we install (or a cut-off pipe) must never read a
+        # half-written desktop.js, which would silently leave out the 待處理 tab and the other desktop extras.
+        [void]$sb.Append('base64 -d > "$D/' + $pair[0] + '.part" <<' + "'__ADK_EOF__'`n" + $b64 + "`n__ADK_EOF__`n")
+        [void]$sb.Append('mv -f "$D/' + $pair[0] + '.part" "$D/' + $pair[0] + '" || exit 1' + "`n")
     }
     # $EntryArgs 只會是程式內寫死的選項（例如 --remotes），不含使用者輸入
     [void]$sb.Append('exec bash --noprofile --norc "$D/' + $Entry + '" ' + $EntryArgs + "`n")

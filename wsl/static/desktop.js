@@ -1678,7 +1678,7 @@
   var PEND_ITEMS_KEY = 'adk.pendingItems'
   var pendingItems = {}
   try { pendingItems = JSON.parse(lsGet(PEND_ITEMS_KEY, '{}')) || {} } catch (e) { pendingItems = {} }
-  var pend = { tab: lsGet(PEND_TAB_KEY, 'all') === 'pend' ? 'pend' : 'all', els: {}, gh: {}, first: {}, sig: '', n: 0, tabs: null, panel: null }
+  var pend = { tab: lsGet(PEND_TAB_KEY, 'all') === 'pend' ? 'pend' : 'all', els: {}, gh: {}, fly: {}, first: {}, sig: '', n: 0, tabs: null, panel: null }
   function pendOn() { return !AP || AP.load().pendTab !== false }
   function entryActivity(e) {
     var raw = e.kind === 'remote' ? ((findRemote(e.name, e.id) || {}).session || {}).last_activity_at : lastAct[e.id]
@@ -1800,6 +1800,110 @@
     if (!a) return
     setClayFace(b.fc, 'surprised')
     setTimeout(function () { if (b.isConnected) setClayFace(b.fc, clayKind(b._e)) }, 430)
+  }
+  // A capsule you answered dissolves into sparks that drift up along random paths (blue like the capsule, turning teal like the
+  // thinking block), each with a comet tail; they converge on the block, which pops in just before the last of them lands.
+  function pendWarp(g, from) {
+    var to = g.getBoundingClientRect()
+    if (!pendAnimOn() || !to.width || !from.w) return
+    g.style.visibility = 'hidden'
+    var last = 0, N = 12, TAIL = 5, tint = from.c ? 'color-mix(in srgb,' + from.c + ' 65%,#fff)' : '#9bbcff', teal = 'var(--status-running,#73daca)'
+    var cx = to.left + to.width * .5, cy = to.top + to.height / 2
+    for (var k = 0; k < N; k++) {
+      var sx = from.x + Math.random() * from.w, sy = from.y + from.h * (.2 + Math.random() * .6)
+      var ex = cx + (Math.random() - .5) * 50, ey = cy + (Math.random() - .5) * 8
+      var dy = ey - sy, pts = [], sc = [1.5]
+      for (var j = 1; j <= 3; j++) {
+        var f = j / 4, spread = 90 * (1 - f * .8)       // wander widely at first, narrow towards the target
+        pts.push([sx + (ex - sx) * f + (Math.random() - .5) * spread, sy + dy * f + (Math.random() - .5) * 26 * (1 - f * .7)])
+        sc.push(.8 + Math.random() * .5)
+      }
+      var dur = 900 + Math.random() * 200, dl = Math.random() * 120
+      for (var q = 0; q <= TAIL; q++) {
+        var m = q === 0 ? 1 : .6 * Math.pow(.7, q - 1), z = q === 0 ? 7 : 6 * Math.pow(.8, q), s = document.createElement('div')
+        s.style.cssText = 'position:fixed;left:0;top:0;width:' + z.toFixed(1) + 'px;height:' + z.toFixed(1) + 'px;margin:-' + (z / 2).toFixed(2) + 'px;border-radius:50%;pointer-events:none;z-index:9999;background:' + (q === 0 ? '#fff' : tint) +
+          ';box-shadow:0 0 ' + (q === 0 ? 14 : 6) + 'px ' + (q === 0 ? 3 : 1) + 'px ' + (q === 0 ? teal : tint)
+        var kf = [{ transform: 'translate(' + sx + 'px,' + sy + 'px) scale(' + sc[0] + ')', opacity: m, background: q === 0 ? '#fff' : tint }]
+        for (var i = 0; i < 3; i++) kf.push({ transform: 'translate(' + pts[i][0] + 'px,' + pts[i][1] + 'px) scale(' + sc[i + 1].toFixed(2) + ')', opacity: m, offset: (i + 1) / 4 * .85 })
+        kf.push({ transform: 'translate(' + ex + 'px,' + ey + 'px) scale(.7)', opacity: m, offset: .85 })     // full strength until nearly there, then dissolve into the block
+        kf.push({ transform: 'translate(' + ex + 'px,' + ey + 'px) scale(.2)', opacity: 0, background: teal })
+        var lag = q * 40
+        last = Math.max(last, dur + dl + lag)
+        var an = s.animate(kf, { duration: dur, delay: dl + lag, easing: 'cubic-bezier(.3,0,.2,1)', fill: 'both' })
+        document.body.appendChild(s)
+        an.onfinish = (function (n) { return function () { n.remove() } })(s)
+      }
+    }
+    setTimeout(function () {
+      g.style.visibility = ''
+      if (g.isConnected) pAnim(g, [{ opacity: 0, transform: 'scale(.96)', filter: 'brightness(1)' }, { opacity: 1, transform: 'scale(1.03)', filter: 'brightness(1.7)', offset: .5 }, { opacity: 1, transform: 'none', filter: 'none' }], { duration: 300, easing: 'ease-out' })
+    }, Math.max(0, last - 300 - TAIL * 40))
+    setTimeout(function () { g.style.visibility = '' }, last + 600)   // never leave it hidden
+  }
+  // The edge of a thinking block bursts into fine radial hair-lines (like an audio spectrum) on one sliding stretch at a time,
+  // with a few specks drifting off the tips. One canvas per block, one shared ~12fps timer; at most two blocks burst at once.
+  var SPEC_PAD = 10, SPEC_STEP = 2.5, specs = []
+  function specGeom(b) {
+    var w = b.w, h = b.h, r = Math.min(13, h / 2), P = [], seg = [
+      { l: w - 2 * r, f: function (t) { return [r + t, 0, 0, -1] } }, { l: Math.PI * r / 2, f: function (t) { var a = -Math.PI / 2 + t / r; return [w - r + r * Math.cos(a), r + r * Math.sin(a), Math.cos(a), Math.sin(a)] } },
+      { l: h - 2 * r, f: function (t) { return [w, r + t, 1, 0] } }, { l: Math.PI * r / 2, f: function (t) { var a = t / r; return [w - r + r * Math.cos(a), h - r + r * Math.sin(a), Math.cos(a), Math.sin(a)] } },
+      { l: w - 2 * r, f: function (t) { return [w - r - t, h, 0, 1] } }, { l: Math.PI * r / 2, f: function (t) { var a = Math.PI / 2 + t / r; return [r + r * Math.cos(a), h - r + r * Math.sin(a), Math.cos(a), Math.sin(a)] } },
+      { l: h - 2 * r, f: function (t) { return [0, h - r - t, -1, 0] } }, { l: Math.PI * r / 2, f: function (t) { var a = Math.PI + t / r; return [r + r * Math.cos(a), r + r * Math.sin(a), Math.cos(a), Math.sin(a)] } }]
+    seg.forEach(function (s) { for (var t = 0; t < s.l; t += SPEC_STEP) P.push(s.f(t)) })
+    b.pts = P; b.N = P.length
+    b.lines = P.map(function () { return { base: 2 + Math.random() * 3, big: Math.random() < .15, cur: 0, warm: Math.random() < .09 } })
+    var d = window.devicePixelRatio || 1
+    b.cv.width = Math.round((w + 2 * SPEC_PAD) * d); b.cv.height = Math.round((h + 2 * SPEC_PAD) * d)
+    b.cv.style.width = (w + 2 * SPEC_PAD) + 'px'; b.cv.style.height = (h + 2 * SPEC_PAD) + 'px'
+    b.cx.setTransform(d, 0, 0, d, 0, 0)
+  }
+  function specDraw(b, now, bursting) {
+    var cx = b.cx, W = b.w + 2 * SPEC_PAD, H = b.h + 2 * SPEC_PAD
+    cx.clearRect(0, 0, W, H)
+    if (b.st === 'rest') { if (now >= b.next && bursting < 2) { b.st = 'burst'; b.t0 = now; b.life = 1900 + Math.random() * 2300; b.c0 = Math.random() * b.N; b.spd = (Math.random() < .5 ? -1 : 1) * (8 + Math.random() * 8); b.hw = b.N * (.075 + Math.random() * .05); b.dots = [] } else return false }
+    var age = now - b.t0, e = age < 250 ? age / 250 : age > b.life - 400 ? Math.max(0, (b.life - age) / 400) : 1
+    if (age >= b.life) { b.st = 'rest'; b.next = now + 800 + Math.random() * 2400; return false }
+    var cen = b.c0 + b.spd * age / 1000, buckets = [[], [], [], []], warm = [], hw = Math.round(b.hw)
+    for (var i = -hw; i <= hw; i++) {
+      var k = (((Math.round(cen) + i) % b.N) + b.N) % b.N, L = b.lines[k], p = b.pts[k], env = Math.pow(Math.cos(Math.PI / 2 * Math.abs(i) / hw), 2)
+      var tgt = (L.base * (.5 + .5 * env) + env * (L.big ? 6 : 2.2)) * (.4 + .6 * Math.random()) * e
+      L.cur += (tgt - L.cur) * .6
+      if (L.cur < .6) continue
+      var x0 = SPEC_PAD + p[0] + p[2] * .5, y0 = SPEC_PAD + p[1] + p[3] * .5, lc = L.cur
+      if (L.warm) warm.push([x0, y0, x0 + p[2] * lc, y0 + p[3] * lc])
+      else { buckets[0].push([x0, y0, x0 + p[2] * lc * .4, y0 + p[3] * lc * .4]); buckets[1].push([x0 + p[2] * lc * .4, y0 + p[3] * lc * .4, x0 + p[2] * lc * .75, y0 + p[3] * lc * .75]); buckets[2].push([x0 + p[2] * lc * .75, y0 + p[3] * lc * .75, x0 + p[2] * lc, y0 + p[3] * lc]) }
+      if (L.big && b.dots.length < 14 && Math.random() < .22) b.dots.push({ x: x0 + p[2] * lc, y: y0 + p[3] * lc, nx: p[2], ny: p[3], t: now, life: 400 + Math.random() * 300, r: .8 + Math.random() * .6, v: 8 + Math.random() * 7, ph: Math.random() * 6, warm: Math.random() < .17 })
+    }
+    cx.lineWidth = 1; cx.lineCap = 'round'
+    ;[['rgba(190,255,240,.85)', 0], ['rgba(140,240,222,.5)', 1], ['rgba(115,218,202,.2)', 2]].forEach(function (c) {
+      cx.strokeStyle = c[0]; cx.beginPath(); buckets[c[1]].forEach(function (s) { cx.moveTo(s[0], s[1]); cx.lineTo(s[2], s[3]) }); cx.stroke()
+    })
+    cx.strokeStyle = 'rgba(255,158,100,.7)'; cx.beginPath(); warm.forEach(function (s) { cx.moveTo(s[0], s[1]); cx.lineTo(s[2], s[3]) }); cx.stroke()
+    b.dots = b.dots.filter(function (d) {
+      var u = (now - d.t) / d.life; if (u >= 1) return false
+      var x = d.x + d.nx * (1.5 + d.v * u * d.life / 1000) - d.ny * Math.sin(d.ph + u * 6) * 1.2, y = d.y + d.ny * (1.5 + d.v * u * d.life / 1000) + d.nx * Math.sin(d.ph + u * 6) * 1.2
+      cx.fillStyle = (d.warm ? 'rgba(255,158,100,' : 'rgba(150,245,228,') + (.6 * (1 - u)).toFixed(2) + ')'
+      cx.beginPath(); cx.arc(x, y, d.r * (1 - u * .4), 0, 6.3); cx.fill(); return true
+    })
+    return true
+  }
+  setInterval(function () {
+    var live = pendLive() && !document.hidden, now = performance.now(), bursting = 0
+    specs = specs.filter(function (b) { return b.g.isConnected || !b.seen })
+    specs.forEach(function (b) { if (b.st === 'burst') bursting++ })
+    specs.forEach(function (b) {
+      if (!b.g.isConnected) return
+      b.seen = true
+      if (!live) { if (b.st === 'burst') { b.st = 'rest'; b.cx.clearRect(0, 0, b.cv.width, b.cv.height); b.next = now + 600 } return }
+      var w = b.g.offsetWidth, h = b.g.offsetHeight
+      if (!w || !h) return
+      if (w !== b.w || h !== b.h) { b.w = w; b.h = h; specGeom(b) }
+      if (specDraw(b, now, bursting) && b.st === 'burst' && now - b.t0 < 20) bursting++
+    })
+  }, 83)
+  function pendJit(g) {
+    var cv = document.createElement('canvas'); cv.className = 'adk-spec'; g.appendChild(cv)
+    specs.push({ g: g, cv: cv, cx: cv.getContext('2d'), w: 0, h: 0, st: 'rest', next: performance.now() + 500 + Math.random() * 2500, dots: [], seen: false })
   }
   function pendFlip(pile, fn) {
     var before = new Map()
@@ -1973,7 +2077,11 @@
       Object.keys(map).forEach(function (k) {
         if (keep[k]) return
         var n = map[k]; delete map[k]
-        if (isPile && running[k]) pendFlip(pile, function () { n.remove() })
+        if (isPile && running[k]) {
+          var rc = n.getBoundingClientRect()
+          pend.fly[k] = { x: rc.left, y: rc.top, w: rc.width, h: rc.height, c: n.style.getPropertyValue('--c') }
+          pendFlip(pile, function () { n.remove() })
+        }
         else if (isPile) pendLeave(n, pile, !!n._bye); else n.remove()
       })
       list.forEach(function (e, i) {
@@ -1991,6 +2099,8 @@
         var kids = Array.prototype.filter.call(box.children, function (c) { return !c.classList.contains('adk-leaving') })
         if (kids[i] !== n) box.insertBefore(n, kids[i] || null)
         if (isNew && isPile && !first) pendDrop(n, pile)
+        if (isNew && !isPile && !first && pend.fly[e.key]) pendWarp(n, pend.fly[e.key])
+        if (!isPile) delete pend.fly[e.key]
       })
     }
     sync(pile, pend.els, w, function (e) {
@@ -2017,9 +2127,14 @@
       return b
     }, true)
     sync(air, pend.gh, run, function (e) {
-      var g = el('div', 'adk-pg')
+      var g = el('button', 'adk-pg')
+      g.type = 'button'; g.title = '點擊查看 ' + e.title
+      // random timings so the flicker of each block is out of step with its neighbours
+      g.style.setProperty('--dj', (.9 + Math.random() * .9).toFixed(2) + 's'); g.style.setProperty('--dl', '-' + (Math.random() * 3).toFixed(2) + 's')
       g.appendChild(clayEl('thinking', clayPersona(e.where + '/' + e.title)))
-      g.appendChild(el('span', 'adk-nm')); g.appendChild(el('span', 'adk-meta', '執行中'))
+      g.appendChild(el('span', 'adk-nm')); g.appendChild(el('span', 'adk-meta', '思考中'))
+      g.addEventListener('click', function () { goTo(g._e) })
+      pendJit(g)
       return g
     }, false)
     pend.ready = true
