@@ -1427,6 +1427,95 @@ async def chat_sessions(fresh=False):
     return rows
 
 
+# ---------------------------------------------------------------- background jobs of local sessions
+# agent-deck only sees the agent's prompt, so a session whose agent started a background process (dev server, build,
+# watcher) looks idle. Look at the process tree under each session's tmux pane instead. Every agent keeps a few
+# long-lived helper children (MCP servers, agent-deck recall, qmd), which are not jobs.
+BG_HELPER_RE = re.compile(r"mcp|npm exec|npx\b|agent-deck\s+recall|\bqmd\b|codex-code-mode-host|/\.codex/packages/", re.I)
+# Only tools whose helper processes have been checked. Any other tool is left alone (agent-deck's own status),
+# because an untested CLI's resident helpers would be mistaken for background jobs.
+BG_TOOLS = ("claude", "codex")
+BG_CACHE = {"t": 0.0, "data": {}, "lock": None}
+
+
+def bg_scan(panes):
+    """panes: {session_id: pane_pid} -> {session_id: [{pid, age, cmd}]} from /proc (blocking; run in an executor)."""
+    procs = {}
+    try:
+        hz = os.sysconf("SC_CLK_TCK") or 100
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+    except (OSError, ValueError):
+        return {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, "rb") as f:
+                raw = f.read().decode("utf-8", "replace")
+            rest = raw[raw.rindex(")") + 2:].split()
+            state, ppid, start = rest[0], int(rest[1]), int(rest[19])
+            with open("/proc/%s/cmdline" % name, "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (OSError, ValueError, IndexError):
+            continue
+        if state in ("Z", "X"):
+            continue
+        procs[int(name)] = (ppid, cmd, max(0, int(up - start / hz)))
+    kids = {}
+    for pid, (ppid, _, _) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    out = {}
+    for sid, root in panes.items():
+        jobs = []
+        for pid in kids.get(root, []):
+            cmd = procs[pid][1]
+            if BG_HELPER_RE.search(cmd):
+                continue
+            # claude runs a background command as `bash -c '... eval <command>'`: show the command part
+            m = re.search(r"eval\s+(.*)$", cmd)
+            shown = (m.group(1) if m else cmd).replace("'\"'\"'", "'").strip().strip("'\"")
+            jobs.append({"pid": pid, "age": procs[pid][2], "cmd": shown[:200]})
+        if jobs:
+            out[sid] = jobs
+    return out
+
+
+async def bg_jobs():
+    if BG_CACHE["lock"] is None:
+        BG_CACHE["lock"] = asyncio.Lock()
+    async with BG_CACHE["lock"]:
+        now = time.monotonic()
+        if now - BG_CACHE["t"] < 4:
+            return BG_CACHE["data"]
+        rc, out, _ = await run_cli(ad_cmd(FS_LOCAL, "list", "--json"), 30)
+        text = out.decode("utf-8", "replace")
+        i = min([x for x in (text.find("["), text.find("{")) if x >= 0] or [-1])
+        try:
+            data = json.loads(text[i:]) if i >= 0 else None
+        except ValueError:
+            data = None
+        data = data.get("sessions") if isinstance(data, dict) else data
+        by_tmux = {str(s.get("tmux_session")): str(s.get("id")) for s in (data if isinstance(data, list) else [])
+                   if isinstance(s, dict) and s.get("tmux_session") and s.get("id") and s.get("tool") in BG_TOOLS}
+        rc, out, _ = await run_cli(["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"], 10)
+        panes = {}
+        for line in out.decode("utf-8", "replace").splitlines():
+            n, _, p = line.partition("\t")
+            if n in by_tmux and p.isdigit() and by_tmux[n] not in panes:
+                panes[by_tmux[n]] = int(p)
+        result = await asyncio.get_event_loop().run_in_executor(None, bg_scan, panes) if panes else {}
+        BG_CACHE["t"], BG_CACHE["data"] = now, result
+        return result
+
+
+async def handle_bg(req, writer):
+    if cross_site(req) or not has_login_cookie(req):
+        await respond(writer, 401, {"ok": False, "error": "not signed in"})
+        return
+    await respond(writer, 200, {"ok": True, "jobs": await bg_jobs()})
+
+
 async def handle_chat_page(req, writer):
     try:
         with open(os.path.join(State.static_dir, "chat.html"), "rb") as f:
@@ -1800,14 +1889,14 @@ async def handle_remote_create(req, reader, writer):
     except (ValueError, AttributeError, UnicodeError, asyncio.IncompleteReadError):
         await respond(writer, 400, {"ok": False, "error": "bad-request"})
         return
-    known, why = await remote_session_paths(remote)
-    if known is None:
-        await respond(writer, 200, {"ok": False, "message": why})
+    # A path is not limited to those of existing sessions (the dialog's 自訂路徑…): it only has to be a plain
+    # absolute path. A folder that does not exist is reported by agent-deck itself.
+    if ".." in path.split("/"):
+        await respond(writer, 200, {"ok": False, "message": "路徑不可包含 .."})
         return
-    path = known.get(posixpath.normpath(path))
-    if path is None:
-        await respond(writer, 200, {"ok": False, "message": "這個路徑不是 %s 上現有 session 的路徑" % remote})
-        return
+    path = posixpath.normpath(path)
+    if path.startswith("//"):
+        path = "/" + path.lstrip("/")
     # -t=<value> so a title or group that starts with '-' is never taken for a flag
     argv = [State.ad] + State.ad_args + ["remote", remote, "add", path, "-c", tool, "-json"]
     if title:
@@ -2102,6 +2191,8 @@ async def handle(reader, writer):
             await handle_fs(req, reader, writer)
         elif req.path == "/__adk/recall" and req.method == "GET":
             await handle_recall(req, reader, writer)
+        elif req.path == "/__adk/bgjobs" and req.method == "GET":
+            await handle_bg(req, writer)
         elif req.path == "/__adk/chat" and req.method == "GET":
             await handle_chat_page(req, writer)
         elif req.path.startswith("/__adk/chat/") and req.method == "GET":

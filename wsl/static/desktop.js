@@ -476,6 +476,24 @@
   loadLastAct()
   setInterval(loadLastAct, 10000)
   window.addEventListener('focus', loadLastAct)
+  // Background jobs: agent-deck calls a session idle / waiting when the agent only started a background process
+  // (dev server, training run, watcher). The proxy looks at the process tree under the session's tmux pane
+  // (/__adk/bgjobs); such a session is shown in the 待處理 tab's top row like a running one, labelled 等待中.
+  var bgJobs = {}
+  function loadBgJobs() {
+    if (document.visibilityState !== 'visible') return
+    fetch('/__adk/bgjobs', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (d) {
+        if (!d || !d.jobs || typeof d.jobs !== 'object') return
+        bgJobs = d.jobs
+        renderPend()
+      })
+      .catch(function () { /* keep the last values */ })
+  }
+  setTimeout(loadBgJobs, 1500)
+  setInterval(loadBgJobs, 10000)
+  window.addEventListener('focus', loadBgJobs)
   function effLocal(s) {
     var st = (s && s.status) || 'idle'
     return st === 'waiting' && seenOn() && lseen[s.id] ? 'idle' : st
@@ -633,15 +651,15 @@
       finish(r.name + ' 重啟失敗：' + String(e && e.message || e))
     })
   }
-  // "＋ New": create a session on one server. The path can only be one an existing session of that server uses
-  // (the server refuses anything else too); the tools come from that server's own agent-deck.
+  // "＋ New": create a session on one server. The path is one an existing session of that server uses, or a path typed
+  // in after choosing 自訂路徑… (the server only checks its shape; agent-deck reports a folder that does not exist);
+  // the tools come from that server's own agent-deck.
   var newDlg = null
   function closeNewDlg() { if (newDlg) newDlg.remove(); newDlg = null }
   function newRemoteSession(r) {
     closeNewDlg()
     var paths = []
     ;(r.sessions || []).forEach(function (s) { if (s && s.path && paths.indexOf(s.path) < 0) paths.push(s.path) })
-    if (!paths.length) { toast(r.name + ' 上沒有現有的 session，沒有可選的路徑，無法建立新 session', 6000); return }
 
     var overlay = el('div', 'adk-newdlg-bg')
     var box = el('div', 'adk-newdlg')
@@ -656,6 +674,19 @@
     }
     var pathSel = row('專案路徑', el('select'))
     paths.forEach(function (p) { var o = el('option', '', p); o.value = p; pathSel.appendChild(o) })
+    var CUSTOM = '__custom__'
+    var customOpt = el('option', '', '自訂路徑…'); customOpt.value = CUSTOM; pathSel.appendChild(customOpt)
+    if (!paths.length) pathSel.value = CUSTOM
+    var customIn = el('input'); customIn.type = 'text'; customIn.maxLength = 1024
+    customIn.placeholder = '/home/user/project'; customIn.spellcheck = false
+    var customRow = row('自訂專案路徑（server 上的絕對路徑）', customIn).parentNode
+    function syncCustom() {
+      var on = pathSel.value === CUSTOM
+      customRow.style.display = on ? '' : 'none'
+      if (on) customIn.focus()
+    }
+    pathSel.addEventListener('change', syncCustom)
+    customRow.style.display = pathSel.value === CUSTOM ? '' : 'none'
     var titleIn = row('標題（選填，預設用資料夾名稱）', el('input'))
     titleIn.type = 'text'; titleIn.maxLength = 100
     var toolSel = row('工具', el('select'))
@@ -692,7 +723,7 @@
     overlay.appendChild(box)
     document.body.appendChild(overlay)
     newDlg = overlay
-    pathSel.focus()
+    if (pathSel.value === CUSTOM) customIn.focus(); else pathSel.focus()
 
     cancel.addEventListener('click', closeNewDlg)
     overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) closeNewDlg() })
@@ -702,12 +733,17 @@
     })
     ok.addEventListener('click', function () {
       if (ok.disabled) return
+      var chosen = pathSel.value === CUSTOM ? customIn.value.trim() : pathSel.value
+      if (!chosen || chosen.charAt(0) !== '/' || /(^|\/)\.\.(\/|$)/.test(chosen)) {
+        msg.className = 'adk-newdlg-msg err'; msg.textContent = '請輸入 server 上的絕對路徑（以 / 開頭，不含 ..）'
+        customIn.focus(); return
+      }
       ok.disabled = true; cancel.disabled = true
       msg.className = 'adk-newdlg-msg'; msg.textContent = '建立中…'
       var wantStart = startBox.checked
       fetch('/__adk/remote/create', {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ remote: r.name, path: pathSel.value, title: titleIn.value, tool: toolSel.value, group: groupIn.value, start: wantStart })
+        body: JSON.stringify({ remote: r.name, path: chosen, title: titleIn.value, tool: toolSel.value, group: groupIn.value, start: wantStart })
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
@@ -1522,7 +1558,8 @@
     var list = []
     localSessions.forEach(function (s) {
       list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: effLocal(s), rawStatus: s.status || 'idle',
-        tool: s.tool || '', group: s.groupPath || '', where: '本機' })
+        tool: s.tool || '', group: s.groupPath || '', where: '本機',
+        bg: s.status !== 'running' && !!(bgJobs[s.id] && bgJobs[s.id].length) })
     })
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
     rs.forEach(function (r) {
@@ -1689,11 +1726,12 @@
     if (isNaN(t)) t = pend.first[e.key] || (pend.first[e.key] = Date.now())
     return t
   }
+  function isRun(e) { return e.rawStatus === 'running' || !!e.bg }
   function pendEntries() {
     var changed = false, es = [], landed = [], top = Date.now()
     allEntries().forEach(function (e) {
       var item = pendingItems[e.key], act = entryActivity(e), resurfaced = false
-      if (e.rawStatus === 'running') {
+      if (isRun(e)) {
         if (!item) item = pendingItems[e.key] = { kept: false, act: act }
         if (!item.ran) { item.ran = true; changed = true }
         es.push(e)
@@ -1777,7 +1815,7 @@
   // waiting longer = sleepier: awake, then drowsy, then asleep (30 minutes in all)
   var PEND_LIFE = 30 * 60 * 1000
   function clayKind(e) {
-    if (e.rawStatus === 'running') return 'thinking'
+    if (isRun(e)) return 'thinking'
     var age = (Date.now() - e.at) / PEND_LIFE
     return age > .66 ? 'asleep' : age > .36 ? 'sleepy' : 'attentive'
   }
@@ -2050,7 +2088,7 @@
   }
   function renderPend() {
     if (!ensurePend()) return
-    var es = pendEntries(), w = es.filter(function (e) { return e.pending && e.rawStatus !== 'running' }), run = es.filter(function (e) { return e.rawStatus === 'running' })
+    var es = pendEntries(), w = es.filter(function (e) { return e.pending && !isRun(e) }), run = es.filter(isRun)
     var badge = pend.tabs.querySelector('.adk-badge')
     if (badge && badge.textContent !== String(w.length)) {
       badge.textContent = String(w.length)
@@ -2060,7 +2098,7 @@
     pend.n = w.length
     w.sort(function (a, b) { return a.pileAt - b.pileAt })
     run.sort(function (a, b) { return a.title.localeCompare(b.title) })
-    var sig = w.map(function (e) { return e.key + '|' + e.title + '|' + e.rawStatus + '|' + e.at }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title }).join(',')
+    var sig = w.map(function (e) { return e.key + '|' + e.title + '|' + e.rawStatus + '|' + e.at }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title + '|' + (e.bg ? 'bg' : '') }).join(',')
     if (sig === pend.sig) return
     pend.sig = sig
     var pile = pend.panel.querySelector('.adk-pp'), air = pend.panel.querySelector('.adk-air')
@@ -2096,6 +2134,7 @@
         n.querySelector('.adk-nm').textContent = e.title
         var meta = n.querySelector('.adk-meta')
         if (meta && !n.classList.contains('adk-pg')) meta.textContent = [e.tool, e.where === '本機' ? '' : e.where].filter(Boolean).join(' · ')
+        else if (meta) { var lbl = e.bg ? '等待中' : '思考中'; if (meta.textContent !== lbl) meta.textContent = lbl }
         var kids = Array.prototype.filter.call(box.children, function (c) { return !c.classList.contains('adk-leaving') })
         if (kids[i] !== n) box.insertBefore(n, kids[i] || null)
         if (isNew && isPile && !first) pendDrop(n, pile)
@@ -2120,7 +2159,7 @@
       bye.addEventListener('click', function () {
         var item = pendingItems[b._e.key]
         if (!item) return
-        item.kept = false; item.act = entryActivity(b._e); item.ran = b._e.rawStatus === 'running'
+        item.kept = false; item.act = entryActivity(b._e); item.ran = isRun(b._e)
         lsSet(PEND_ITEMS_KEY, JSON.stringify(pendingItems))
         b._bye = true; pend.sig = ''; renderPend()
       })
