@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
 mod desktop;
 mod fixture;
 mod model;
@@ -82,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tray,
                 smoke: smoke.then_some(Smoke {
                     wsl: options.wsl,
-                    ready: false,
+                    ..Smoke::default()
                 }),
             };
             std::thread::spawn(move || {

@@ -9,7 +9,7 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 - 雙擊 Preview.cmd 會建置並開啟預覽。點視窗的關閉按鈕後，從系統匣開啟或選「結束預覽」。開發期間請保留命令列視窗。
 - 在 PowerShell 執行 `.\Preview.cmd --test` 可執行格式檢查、Python 測試、Rust 測試和隱藏的 WebView2 載入測試。首次建置需要下載 Cargo 套件。
 - `.\Preview.cmd --wsl` 會透過 WSL watcher 和代理執行假的 agent-deck（preview/demo-agent-deck.py）。Build desktop 每 10 秒在執行中與等待中之間切換，可用來測試通知和點擊跳轉。工作樹需位於本機磁碟，WSL 需將它掛載在 /mnt。
-- `.\Preview.cmd --wsl --profile <名稱>` 會改接 WSL 內真正的 agent-deck。它會為該 profile 另外啟動一個 agent-deck web，畫面中的操作會影響真實 session，請使用測試 profile。此模式尚未驗證。
+- `.\Preview.cmd --wsl --profile <名稱>` 會改接 WSL 內真正的 agent-deck。它會為該 profile 另外啟動一個 agent-deck web，畫面中的操作會影響真實 session，請使用測試 profile。**遠端主機是所有 profile 共用的**：REMOTES 區塊仍會列出真正的遠端 session，停止、重啟和「全部重啟」都會實際執行，測試時請勿操作。
 - 執行 `.\Preview.cmd --test-wsl` 可測試 WSL watcher，以及從通知到切換 session 的流程（以模擬點擊代替真正的 Windows 通知）。需要預設的 WSL 發行版，以及其中的 bash、python3 和 tmux。測試使用假的 agent-deck，不需要安裝正式版。
 - 未加 `--wsl` 時只有固定的測試資料，沒有 SSH、真正的終端機或檔案預覽。每次啟動的連接埠不同，網頁偏好設定可能不會保留。各模式共用單一執行個體，切換前請先結束預覽。
 
@@ -20,7 +20,7 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 - crates/desktop 只啟動同一工作樹的 preview/server.py。Python 以隔離模式執行，綁定 127.0.0.1 的隨機埠。Rust 只接受該程序輸出的本機 URL，並排除 8440、8441。預設模式不呼叫 WSL。所有模式都不讀正式版 token 或設定、不建立捷徑。
 - `--wsl` 每次啟動會產生新的 token 和隨機埠。代理是真的，所以使用量等面板可能讀取 WSL 使用者的本機資料。
 - Windows 通知需要在 HKCU\Software\Classes\AppUserModelId\dev.agentdeck.desktop.preview 寫入顯示名稱。結束預覽時會清除已送出的通知，這個機碼會保留。
-- 視窗僅允許同源導覽，拒絕彈出新視窗。預覽 WebView 沒有獲授 Tauri 命令權限。結束時關閉子程序 stdin，逾時只回收自己建立的子程序。
+- 視窗只能載入預覽自己的網址，也只有這些網址能開新視窗。其他 http 和 https 連結會交給預設瀏覽器，其餘協定一律擋下。只有預覽自己的網址能直接讀取剪貼簿。在終端機按右鍵只會開啟視窗的選單，不會傳給 tmux。焦點在終端機時，Ctrl+F、F5 等按鍵會送進 shell，在終端機以外才是瀏覽器快捷鍵。預覽 WebView 沒有獲授 Tauri 命令權限。結束時關閉子程序 stdin，逾時只回收自己建立的子程序。
 - preview/sessions.json 同時供 Rust 系統匣和 Python 模擬 API 使用。靜態資源來自此工作樹的 wsl/static。模擬頁面只重建部分上游 DOM，無法證明所有上游介面均相容。
 
 ## Watcher 的使用限制

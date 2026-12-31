@@ -2,6 +2,7 @@
 //! It is not the main thread, because Tauri windows cannot be built from an event handler.
 
 use crate::{
+    browser::Browser,
     model::{Action, Effect, Model, Notice, Target, Tray},
     source::Source,
     toast::Toaster,
@@ -15,8 +16,7 @@ use std::{
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIcon,
-    webview::NewWindowResponse,
-    AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry,
+    AppHandle, Manager, Url, WebviewWindow, Wry,
 };
 
 pub const WINDOW: &str = "preview";
@@ -26,6 +26,10 @@ pub enum Message {
     Do(Action),
     /// The mock page finished loading. Only the smoke test cares.
     PageReady,
+    /// Reported instead of opening the default browser. Smoke test only.
+    External(String),
+    /// A new window is about to show a page. Smoke test only.
+    PopupShown,
     Quit(i32),
 }
 
@@ -51,10 +55,22 @@ pub struct Desktop {
 }
 
 /// Progress of the hidden test run.
+#[derive(Default)]
 pub struct Smoke {
     pub wsl: bool,
     pub ready: bool,
+    pub links: Vec<String>,
+    pub popups: usize,
 }
+
+/// Every way a page opens a link. Only the chat page belongs to the preview.
+const SMOKE_LINKS: &str = "
+    const w = window.open(); w.opener = null; w.location.href = 'https://example.com/blank-first'
+    window.open('https://example.com/direct', '_blank', 'noopener')
+    window.open('/__adk/chat', 'adk-chat')
+    const a = document.createElement('a'); a.href = 'https://example.com/plain-link'
+    document.body.append(a); a.click(); a.remove()
+    location.href = 'https://example.com/scripted'";
 
 impl Desktop {
     /// Runs until Quit, then stops the source before leaving the application.
@@ -79,6 +95,14 @@ impl Desktop {
                 Message::Do(action) => action,
                 Message::PageReady => {
                     self.page_ready();
+                    continue;
+                }
+                Message::External(url) => {
+                    self.link_seen(Some(url));
+                    continue;
+                }
+                Message::PopupShown => {
+                    self.link_seen(None);
                     continue;
                 }
                 Message::Quit(status) => {
@@ -149,23 +173,13 @@ impl Desktop {
     }
 
     fn build_window(&self, url: &Url) -> tauri::Result<()> {
-        let smoke = self.smoke.is_some();
-        let ports = self.ports.clone();
-        let sender = self.sender.clone();
-        let window =
-            WebviewWindowBuilder::new(&self.app, WINDOW, WebviewUrl::External(url.clone()))
-                .title("Agent Deck Preview")
-                .inner_size(1200.0, 800.0)
-                .visible(!smoke)
-                .incognito(smoke)
-                .on_navigation(move |target| allowed(target, &ports))
-                .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_document_title_changed(move |_, title| {
-                    if title == "Agent Deck Preview · Ready" {
-                        let _ = sender.send(Message::PageReady);
-                    }
-                })
-                .build()?;
+        let browser = Browser {
+            app: self.app.clone(),
+            ports: self.ports.clone(),
+            sender: self.sender.clone(),
+            smoke: self.smoke.is_some(),
+        };
+        let window = browser.window(WINDOW, url)?;
         window.on_window_event({
             let window = window.clone();
             move |event| {
@@ -200,8 +214,34 @@ impl Desktop {
             smoke.ready = true;
             if !smoke.wsl {
                 println!("Loaded mock sessions and desktop assets");
-                let _ = self.sender.send(Message::Quit(0));
+                if let Some(window) = self.app.get_webview_window(WINDOW) {
+                    let _ = window.eval(SMOKE_LINKS);
+                }
             }
+        }
+    }
+
+    /// Finish the fixture smoke test once all links went where they should.
+    fn link_seen(&mut self, external: Option<String>) {
+        let Some(smoke) = &mut self.smoke else { return };
+        match external {
+            Some(url) => smoke.links.push(url),
+            None => smoke.popups += 1,
+        }
+        smoke.links.sort();
+        let expected = ["blank-first", "direct", "plain-link", "scripted"]
+            .map(|name| format!("https://example.com/{name}"));
+        if smoke.links == expected && smoke.popups == 1 {
+            // Wait a little: opening a link twice is a failure too.
+            let sender = self.sender.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                println!("External links leave the preview, own pages open in a window");
+                let _ = sender.send(Message::Quit(0));
+            });
+        } else if smoke.links.len() > expected.len() || smoke.popups > 1 {
+            eprintln!("Unexpected links: {:?}, {}", smoke.links, smoke.popups);
+            let _ = self.sender.send(Message::Quit(1));
         }
     }
 
@@ -221,12 +261,6 @@ impl Desktop {
             let _ = sender.send(Message::Quit(1));
         });
     }
-}
-
-fn allowed(target: &Url, ports: &[u16]) -> bool {
-    target.scheme() == "http"
-        && target.host_str() == Some("127.0.0.1")
-        && target.port().is_some_and(|port| ports.contains(&port))
 }
 
 fn menu(app: &AppHandle, tray: &Tray) -> tauri::Result<Menu<Wry>> {
@@ -300,22 +334,6 @@ fn clients(response: &str) -> u64 {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-
-    #[test]
-    fn window_stays_on_the_configured_ports() {
-        let ok = |url: &str| allowed(&Url::parse(url).unwrap(), &[50001, 50002]);
-        assert!(ok("http://127.0.0.1:50001/s/a") && ok("http://127.0.0.1:50002/"));
-        for url in [
-            "http://127.0.0.1:8440/",
-            "http://127.0.0.1/",
-            "https://127.0.0.1:50001/",
-            "http://localhost:50001/",
-            "http://127.0.0.1:50001@example.com/",
-            "file:///C:/x",
-        ] {
-            assert!(!ok(url), "{url}");
-        }
-    }
 
     #[test]
     fn menu_ids_cannot_be_confused_with_sessions() {
