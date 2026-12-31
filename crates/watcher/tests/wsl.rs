@@ -93,11 +93,16 @@ impl Sandbox {
     }
 
     fn start(&self, web: Option<Web>, stall: Duration) -> Client {
+        self.start_command("fake/agent-deck", web, stall)
+    }
+
+    fn start_command(&self, command: &str, web: Option<Web>, stall: Duration) -> Client {
         let config = Config {
-            distro: None,
+            // Blank settings must behave like missing ones.
+            distro: Some(String::new()),
             root: self.root.clone(),
-            agent_deck: format!("~/{}/fake/agent-deck", self.root),
-            profile: None,
+            agent_deck: format!("~/{}/{command}", self.root),
+            profile: Some(String::new()),
             poll_secs: 1,
             web,
             version: "test".into(),
@@ -275,6 +280,26 @@ fn restarts_a_silent_watcher() {
     sandbox.mode("ok");
     client.snapshot("running");
     assert!(client.tracker.connected());
+
+    drop(client);
+    sandbox.assert_cleaned_up();
+}
+
+#[test]
+#[ignore = "needs WSL"]
+fn explains_a_missing_agent_deck() {
+    let sandbox = Sandbox::new("missing");
+    let mut client = sandbox.start_command("no-such-command", None, WAIT);
+    let (update, _) = client.until("exit", |u| matches!(u, Update::Down(_)));
+    assert!(
+        matches!(update, Update::Down(Down::Exited { code: Some(3), .. })),
+        "{update:?}"
+    );
+    let error = client.tracker.last_error().unwrap();
+    assert!(
+        error.starts_with("WSL 內找不到 agent-deck（") && error.contains("no-such-command"),
+        "{error}"
+    );
 
     drop(client);
     sandbox.assert_cleaned_up();

@@ -10,6 +10,7 @@ pub use supervisor::Timing;
 use adk_core::{Event, Notification, Tracker};
 use std::{
     fmt, io,
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
@@ -20,7 +21,11 @@ use std::{
 pub enum Update {
     Event(Event),
     /// A record that could not be decoded. The watcher is still running.
-    Invalid(String),
+    /// `line` holds at most its first 300 characters.
+    Invalid {
+        error: String,
+        line: String,
+    },
     Stderr(String),
     /// The process is gone, and any earlier WebReady is void. A restart follows by itself.
     Down(Down),
@@ -29,7 +34,8 @@ pub enum Update {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Down {
     StartFailed(String),
-    /// `detail` is the last free-form message, which often explains the exit.
+    /// `detail` joins the last few free-form messages since a snapshot. They often
+    /// explain the exit.
     Exited {
         code: Option<i32>,
         detail: String,
@@ -46,7 +52,7 @@ impl fmt::Display for Down {
             Down::Exited {
                 reported: Some(reason),
                 ..
-            } => f.write_str(reason),
+            } => f.write_str(&describe_error(reason)),
             Down::Exited { code, detail, .. } => {
                 let code = code.map_or("?".into(), |c| c.to_string());
                 write!(f, "WSL 端程序結束（代碼 {code}），稍後自動重連")?;
@@ -60,13 +66,25 @@ impl fmt::Display for Down {
     }
 }
 
+/// Wording for the text of an ERR record.
+fn describe_error(reason: &str) -> String {
+    match reason.strip_prefix("NOTFOUND") {
+        Some(command) => format!(
+            "WSL 內找不到 agent-deck（{}），請在設定檔指定完整路徑",
+            command.trim()
+        ),
+        None => format!("agent-deck 錯誤：{reason}"),
+    }
+}
+
 impl Update {
     /// Feed this update to the tracker.
     pub fn apply_to(self, tracker: &mut Tracker, now: Instant) -> Option<Notification> {
         match self {
+            Update::Event(Event::Error(reason)) => tracker.disconnect(describe_error(&reason)),
             Update::Event(event) => return tracker.apply(event, now),
             Update::Down(down) => tracker.disconnect(down.to_string()),
-            Update::Invalid(_) | Update::Stderr(_) => {}
+            Update::Invalid { .. } | Update::Stderr(_) => {}
         }
         None
     }
@@ -96,7 +114,7 @@ impl Watcher {
         // Hold the lease across restarts. Two desktop processes sharing a root
         // would otherwise repeatedly kill each other's WSL workers.
         let lease = lock_root(&config.root)?;
-        let distro = config.distro.clone();
+        let distro = bundle::given(&config.distro).map(str::to_owned);
         Ok(Self::run(config.script(), timing, move || {
             let _keep_alive = &lease;
             spawn_wsl(distro.as_deref())
@@ -137,21 +155,46 @@ impl Drop for Watcher {
     }
 }
 
-// Reserve the name across distributions as the default distro may also be named explicitly.
-// Keep the empty file in place: removing a locked inode would allow a second owner.
+/// Reserve the name across distributions, as the default distro may also be named explicitly.
+/// Windows refuses a second open and deletes the file with the last handle, even after a crash.
+#[cfg(windows)]
 fn lock_root(root: &str) -> io::Result<std::fs::File> {
-    let path = std::env::temp_dir().join(format!("adk-{}.lock", root.replace('/', "_")));
-    let file = std::fs::File::options()
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
-    file.try_lock().map_err(io::Error::from)?;
-    Ok(file)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(lock_path(root))
+        .map_err(|error| match error.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another watcher is using this WSL directory",
+            ),
+            _ => error,
+        })
+}
+
+#[cfg(not(windows))]
+fn lock_root(_: &str) -> io::Result<std::fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn lock_path(root: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("adk-{}.lock", root.replace('/', "_")))
+}
+
+/// Full path, so that a wsl.exe next to the application or on PATH is never picked up.
+fn wsl_exe() -> PathBuf {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windows).join("System32").join("wsl.exe")
 }
 
 fn spawn_wsl(distro: Option<&str>) -> io::Result<Child> {
-    let mut command = Command::new("wsl.exe");
+    let mut command = Command::new(wsl_exe());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -194,7 +237,10 @@ mod tests {
         assert!(tracker.connected());
         Update::Event(Event::Error("NOTFOUND agent-deck".into())).apply_to(&mut tracker, now);
         exited(Some("NOTFOUND agent-deck")).apply_to(&mut tracker, now);
-        assert_eq!(tracker.last_error(), Some("NOTFOUND agent-deck"));
+        assert_eq!(
+            tracker.last_error(),
+            Some("WSL 內找不到 agent-deck（agent-deck），請在設定檔指定完整路徑")
+        );
         exited(None).apply_to(&mut tracker, now);
         assert!(tracker.last_error().unwrap().contains("bye"));
         Update::Down(Down::Stalled(Duration::ZERO)).apply_to(&mut tracker, now);
@@ -202,6 +248,13 @@ mod tests {
             tracker.last_error(),
             Some("agent-deck 沒有回應，重新連線中…")
         );
+    }
+
+    #[test]
+    fn list_errors_are_labelled() {
+        let mut tracker = Tracker::default();
+        Update::Event(Event::Error("[rc=1] boom".into())).apply_to(&mut tracker, Instant::now());
+        assert_eq!(tracker.last_error(), Some("agent-deck 錯誤：[rc=1] boom"));
     }
 
     #[test]
@@ -227,13 +280,25 @@ mod tests {
         assert_eq!(updates.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn uses_the_system_wsl() {
+        let path = wsl_exe();
+        assert!(path.is_absolute() && path.ends_with(r"System32\wsl.exe"));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn exclusive_root_until_owner_exits() {
         let root = format!(".cache/adk-watcher-test/lock-{}", std::process::id());
         let owner = lock_root(&root).unwrap();
-        assert!(lock_root(&root).is_err());
+        assert!(lock_path(&root).exists());
+        let error = lock_root(&root).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         drop(owner);
-        assert!(lock_root(&root).is_ok());
+        assert!(!lock_path(&root).exists());
+        drop(lock_root(&root).unwrap());
+        assert!(!lock_path(&root).exists());
     }
 
     #[cfg(windows)]
@@ -274,6 +339,25 @@ raise SystemExit(7)
             tracker.last_error(),
             Some("WSL 端程序結束（代碼 7），稍後自動重連：final error")
         );
+        watcher.stop().join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bad_records_keep_their_text_and_old_messages_are_dropped() {
+        let (watcher, updates) = mock(
+            r#"
+import os
+os.write(1,b"LOG stale\nOK []\nOK broken\nline one\nline two\n")
+"#,
+        );
+        let mut updates = std::iter::from_fn(|| updates.recv_timeout(Duration::from_secs(5)).ok());
+        assert!(updates.any(|u| matches!(u, Update::Invalid { line, .. } if line == "OK broken")));
+        let down = updates.find_map(|u| match u {
+            Update::Down(Down::Exited { detail, .. }) => Some(detail),
+            _ => None,
+        });
+        assert_eq!(down.as_deref(), Some("line one；line two"));
         watcher.stop().join().unwrap();
     }
 

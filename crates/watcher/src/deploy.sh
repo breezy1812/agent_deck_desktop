@@ -1,11 +1,12 @@
 # Preamble for bash -s. D and live are set by bundle.rs.
 umask 077
 reject() { echo "Unsafe watcher directory: $1" >&2; exit 1; }
-home=$(realpath -e -- "$HOME") || exit 1
+# ~/.cache itself may be a link to another disk. Everything below it must be real.
+cache=$(realpath -m -- "$HOME/.cache") || exit 1
 installed=$(realpath -m -- "$live") || exit 1
 root=$(realpath -m -- "$D") || exit 1
 # Compare the resolved path against its intended spelling before creating anything.
-[ "$root" = "$home/${D#"$HOME"/}" ] || reject "$D"
+[ "$root" = "$cache/${D#"$HOME"/.cache/}" ] || reject "$D"
 case "$root/" in "$installed/"*) reject "$D";; esac
 case "$installed/" in "$root/"*) reject "$D";; esac
 for dir in "$D/static" "$D/run"; do

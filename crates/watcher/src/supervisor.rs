@@ -3,6 +3,7 @@
 use crate::{Down, Update};
 use adk_core::{parse_line, Event};
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     process::Child,
     sync::{
@@ -49,6 +50,31 @@ pub enum Output {
     Stderr(String),
     StdoutEof,
     StderrEof,
+}
+
+/// The latest free-form messages. wsl.exe spreads one error over several lines.
+#[derive(Default)]
+struct Detail(VecDeque<String>);
+
+impl Detail {
+    fn push(&mut self, text: &str) {
+        if self.0.back().is_some_and(|last| last == text) {
+            return;
+        }
+        if self.0.len() == 3 {
+            self.0.pop_front();
+        }
+        self.0.push_back(excerpt(text));
+    }
+
+    fn text(self) -> String {
+        Vec::from(self.0).join("；")
+    }
+}
+
+/// Enough of a line to diagnose it, without copying a whole snapshot into a log.
+fn excerpt(line: &str) -> String {
+    line.chars().take(300).collect()
 }
 
 /// Kills the child however the supervisor leaves the scope.
@@ -151,7 +177,7 @@ fn watch(
     retry: &mut Option<Duration>,
 ) -> Option<Down> {
     let mut last_record = Instant::now();
-    let mut detail = String::new();
+    let mut detail = Detail::default();
     let mut reported = None;
     let mut stderr_done = false;
     let mut draining: Option<Instant> = None;
@@ -164,7 +190,7 @@ fn watch(
             if remaining.is_zero() || (stderr_done && status.is_some()) {
                 return Some(Down::Exited {
                     code: status.and_then(|s| s.code()),
-                    detail,
+                    detail: detail.text(),
                     reported,
                 });
             }
@@ -188,18 +214,23 @@ fn watch(
                             Event::Snapshot(_) => {
                                 *retry = None;
                                 reported = None;
+                                // Messages from before a healthy record explain nothing.
+                                detail = Detail::default();
                             }
                             Event::Error(reason) => reported = Some(reason.clone()),
-                            Event::Log(text) => detail.clone_from(text),
+                            Event::Log(text) => detail.push(text),
                             _ => {}
                         }
                         Update::Event(event)
                     }
-                    Err(error) => Update::Invalid(error),
+                    Err(error) => Update::Invalid {
+                        error,
+                        line: excerpt(&line),
+                    },
                 }
             }
             Output::Stderr(line) => {
-                detail.clone_from(&line);
+                detail.push(&line);
                 Update::Stderr(line)
             }
             Output::StdoutEof => {
@@ -242,6 +273,16 @@ mod tests {
         let mut lines = Vec::new();
         read_lines(&b"a\r\n\n \nb\xff\nW\0S\0L\0\nend"[..], |l| lines.push(l));
         assert_eq!(lines, ["a", "b\u{fffd}", "WSL", "end"]);
+    }
+
+    #[test]
+    fn detail_keeps_the_last_three_distinct_messages() {
+        let mut detail = Detail::default();
+        for text in ["old", "a", "a", "b", &"長".repeat(400)] {
+            detail.push(text);
+        }
+        assert_eq!(detail.text(), format!("a；b；{}", "長".repeat(300)));
+        assert_eq!(Detail::default().text(), "");
     }
 
     #[cfg(windows)]

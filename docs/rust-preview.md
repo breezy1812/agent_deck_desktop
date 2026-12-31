@@ -21,8 +21,8 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 
 ## Watcher 的使用限制
 
-- 部署目錄只接受 `.cache/agent-deck-preview`、`.cache/adk-watcher/<名稱>` 或測試專用的 `.cache/adk-watcher-test/<名稱>`。不同發行版也請使用不同名稱。Windows 暫存目錄中的空白鎖檔會保留，程序結束時作業系統會釋放鎖定。
-- 部署前會檢查實際路徑與符號連結。所有檔案解碼成功後才逐檔替換。若替換途中中斷，可能同時存在兩個版本的檔案，下一次部署會重新寫入。
+- 部署目錄只接受 `.cache/agent-deck-preview`、`.cache/adk-watcher/<名稱>` 或測試專用的 `.cache/adk-watcher-test/<名稱>`。不同發行版也請使用不同名稱。Windows 暫存目錄中的鎖檔會在 watcher 或程序結束時自動刪除。
+- 部署前會檢查實際路徑與符號連結。`~/.cache` 本身可以是連到其他位置的符號連結，其下的部署目錄不行。所有檔案解碼成功後才逐檔替換。若替換途中中斷，可能同時存在兩個版本的檔案，下一次部署會重新寫入。
 - `Watcher::stop()` 立即傳回背景執行緒的 handle。離開應用程式或重用同一目錄前，請在背景呼叫 `join()`，等待 Windows 端回收 wsl.exe。直接丟棄 watcher 只會要求停止。WSL 內的程序會在下次寫入時自行清理。
 
 ## 切換正式版前
