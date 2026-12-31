@@ -9,23 +9,24 @@ if exist "target\tools\cargo\bin\cargo.exe" (
 set "CARGO_BUILD_JOBS=4"
 cargo build --locked -p adk-preview || exit /b 1
 rustc -vV | findstr /c:"host: x86_64-pc-windows-gnu" >nul
-if not errorlevel 1 (
-  python -I -B preview\loader.py || exit /b 1
-)
+if errorlevel 1 goto built
+python -I -B preview\loader.py || exit /b 1
+:built
 set "PATH=%CD%\target\debug;%PATH%"
-if /i "%~1"=="--test" (
-  cargo fmt --all --check || exit /b 1
-  python -I -B preview\test_server.py -v || exit /b 1
-  cargo test --workspace --locked || exit /b 1
-  target\debug\adk-preview.exe --smoke || exit /b 1
-  exit /b 0
-)
-if /i "%~1"=="--test-wsl" (
-  cargo test --locked -p adk-watcher -- --ignored || exit /b 1
-  exit /b 0
-)
-target\debug\adk-preview.exe
-if errorlevel 1 (
-  pause
-  exit /b 1
-)
+rem Leave through labels: PowerShell sees "exit /b 1" inside parentheses as success.
+if /i "%~1"=="--test" goto test
+if /i "%~1"=="--test-wsl" goto test_wsl
+target\debug\adk-preview.exe && exit /b 0
+pause
+exit /b 1
+
+:test
+cargo fmt --all --check || exit /b 1
+python -I -B preview\test_server.py -v || exit /b 1
+cargo test --workspace --locked || exit /b 1
+target\debug\adk-preview.exe --smoke || exit /b 1
+exit /b 0
+
+:test_wsl
+cargo test --locked -p adk-watcher -- --ignored || exit /b 1
+exit /b 0
