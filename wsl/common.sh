@@ -18,7 +18,8 @@ adk_import_path() {
   [ -x "$sh" ] || sh=/bin/bash
   tmp=$(mktemp 2>/dev/null || echo "/tmp/adk-path-$$")
   # written to a file, not a pipe, so background jobs started by .bashrc cannot hold us up
-  ADK_TMP="$tmp" timeout 8 "$sh" "$1" 'printf "%s" "$PATH" > "$ADK_TMP"' </dev/null >/dev/null 2>&1
+  # setsid: with a terminal, an interactive shell in the background is stopped and ignores TERM
+  ADK_TMP="$tmp" timeout -k 2 8 $(command -v setsid) "$sh" "$1" 'printf "%s" "$PATH" > "$ADK_TMP"' </dev/null >/dev/null 2>&1
   p=$(head -c 8192 "$tmp" 2>/dev/null | tr -d '\r\n'); rm -f "$tmp"
   case "$p" in */*:*) ;; */*) p=${p// /:} ;; *) p= ;; esac
   [ -n "$p" ] && PATH="$PATH:$p"
