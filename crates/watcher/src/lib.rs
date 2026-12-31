@@ -99,6 +99,21 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn start(config: &Config, timing: Timing) -> io::Result<(Self, Receiver<Update>)> {
+        Self::start_with_backend(config, timing, None)
+    }
+
+    /// A packaged Linux frontend is optional. Never pick one from a previous deployment.
+    pub fn start_with_backend(
+        config: &Config,
+        timing: Timing,
+        backend: Option<&[u8]>,
+    ) -> io::Result<(Self, Receiver<Update>)> {
+        if backend.is_some_and(|bin| !bin.starts_with(b"\x7fELF") || bin.len() > 32 * 1024 * 1024) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Linux frontend",
+            ));
+        }
         config
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -115,7 +130,7 @@ impl Watcher {
         // would otherwise repeatedly kill each other's WSL workers.
         let lease = lock_root(&config.root)?;
         let distro = bundle::given(&config.distro).map(str::to_owned);
-        Ok(Self::run(config.script(), timing, move || {
+        Ok(Self::run(config.script(backend), timing, move || {
             let _keep_alive = &lease;
             spawn_wsl(distro.as_deref())
         }))

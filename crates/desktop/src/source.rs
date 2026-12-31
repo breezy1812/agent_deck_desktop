@@ -13,6 +13,9 @@ use std::{
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub smoke: bool,
+    pub background: bool,
+    pub migrate: bool,
+    pub rust_proxy: bool,
     pub wsl: bool,
     /// Use the real agent-deck with this profile instead of the demo command.
     pub profile: Option<String>,
@@ -24,6 +27,9 @@ impl Options {
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--background" => options.background = true,
+                "--migrate-settings" => options.migrate = true,
+                "--rust-proxy" => options.rust_proxy = true,
                 "--smoke" => options.smoke = true,
                 "--wsl" => options.wsl = true,
                 "--profile" => {
@@ -38,6 +44,12 @@ impl Options {
         }
         if options.profile.is_some() && (!options.wsl || options.smoke) {
             return Err("--profile only works with --wsl, and not with --smoke".into());
+        }
+        if options.smoke && (options.background || options.migrate) {
+            return Err("smoke tests cannot run in the background or migrate settings".into());
+        }
+        if options.rust_proxy && !options.wsl {
+            return Err("--rust-proxy requires --wsl".into());
         }
         Ok(options)
     }
@@ -94,7 +106,7 @@ impl Source {
         } else {
             ".cache/agent-deck-preview"
         };
-        let config = Config {
+        let mut config = Config {
             distro: None,
             root: root.into(),
             agent_deck,
@@ -103,7 +115,21 @@ impl Source {
             web: Some(web.clone()),
             version: include_str!("../../../VERSION").trim().into(),
         };
-        let (watcher, updates) = Watcher::start(&config, Timing::for_poll(config.poll_secs))?;
+        if options.profile.is_some() {
+            crate::settings::configure(&mut config);
+        }
+        let binary = if options.rust_proxy {
+            let path = asset("adk-backend")
+                .or_else(|_| asset("crates/backend/target/release/adk-backend"))?;
+            Some(std::fs::read(path)?)
+        } else {
+            None
+        };
+        let (watcher, updates) = Watcher::start_with_backend(
+            &config,
+            Timing::for_poll(config.poll_secs),
+            binary.as_deref(),
+        )?;
         Ok(Self {
             process: Process::Watcher(watcher),
             updates,
@@ -140,17 +166,32 @@ fn web() -> io::Result<Web> {
 
 /// preview/demo-agent-deck.py of this worktree, as WSL sees it.
 fn demo_command() -> io::Result<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("crates/desktop is two levels down")
-        .join("preview/demo-agent-deck.py");
+    let path = asset("preview/demo-agent-deck.py")?;
     wsl_path(&path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
             "the demo needs a worktree on a local drive",
         )
     })
+}
+
+pub fn asset(relative: &str) -> io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let installed = exe.with_file_name(relative);
+    if installed.is_file() {
+        return Ok(installed);
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    if exe.starts_with(dev.join("target")) && dev.join(relative).is_file() {
+        return Ok(dev.join(relative));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("missing asset {relative}"),
+    ))
 }
 
 fn wsl_path(path: &Path) -> Option<String> {
@@ -180,6 +221,9 @@ mod tests {
             "--wsl --profile --smoke",
             "--wsl --smoke --profile test",
             "--unknown",
+            "--smoke --background",
+            "--smoke --migrate-settings",
+            "--rust-proxy",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }

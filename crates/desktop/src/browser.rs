@@ -15,13 +15,13 @@ use tauri::{
 };
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-        COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        ICoreWebView2, ICoreWebView2PermissionRequestedEventArgs3, COREWEBVIEW2_PERMISSION_KIND,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
     },
     PermissionRequestedEventHandler,
 };
 use windows::{
-    core::{w, Result, HSTRING, PWSTR},
+    core::{w, Interface, Result, HSTRING, PWSTR},
     Win32::{
         System::Com::CoTaskMemFree,
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
@@ -89,7 +89,10 @@ impl Browser {
                         }
                     }
                 });
-        self.build(builder)
+        let builder = crate::settings::prepare(builder, &self.ports);
+        let window = self.build(builder)?;
+        crate::settings::attach(&window, self.ports.clone())?;
+        Ok(window)
     }
 
     fn build(
@@ -230,9 +233,17 @@ unsafe fn allow_clipboard(core: &ICoreWebView2, ports: Vec<u16>) -> Result<()> {
         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
         let mut uri = PWSTR::null();
         args.PermissionKind(&mut kind)?;
+        if kind != COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+            return Ok(());
+        }
         args.Uri(&mut uri)?;
-        if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ && is_own(&take(uri), &ports) {
-            args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+        let source = take(uri);
+        if is_own(&source, &ports) {
+            // A later app may reuse this random port. Never persist our grant.
+            if let Ok(v3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                v3.SetSavesInProfile(false)?;
+                args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+            }
         }
         Ok(())
     }));
@@ -253,7 +264,10 @@ unsafe fn take(text: PWSTR) -> String {
 }
 
 fn is_own(origin: &str, ports: &[u16]) -> bool {
-    Url::parse(origin).is_ok_and(|url| classify(&url, ports) == Link::Own)
+    Url::parse(origin).is_ok_and(|url| {
+        classify(&url, ports) == Link::Own
+            && (url.path() == "/" || url.path().starts_with("/s/") || url.path().starts_with("/g/"))
+    })
 }
 
 #[cfg(test)]
@@ -308,6 +322,7 @@ mod tests {
         for origin in [
             "https://example.com/",
             "http://127.0.0.1:8440/",
+            "http://127.0.0.1:50001/__adk/fs/raw/test",
             "null",
             "",
             "about:blank",

@@ -124,7 +124,7 @@ impl Config {
 
     /// Script for `bash -s`. Contents travel as base64 on stdin, so there are no quoting,
     /// code page or command line length limits. Call `validate` first.
-    pub(crate) fn script(&self) -> String {
+    pub(crate) fn script(&self, backend: Option<&[u8]>) -> String {
         let mut script = format!("D=\"$HOME/{}\"\nlive=\"$HOME/{LIVE_ROOT}\"\n", self.root);
         script.push_str(&include_str!("deploy.sh").replace("\r\n", "\n"));
         script.push('\n');
@@ -136,6 +136,14 @@ impl Config {
                 "base64 -d > \"$stage/{name}\" <<'__ADK_EOF__' || exit 1\n{data}\n__ADK_EOF__\n"
             ));
         }
+        if let Some(binary) = backend {
+            let data = STANDARD.encode(binary);
+            script.push_str(&format!(
+                "base64 -d > \"$stage/adk-backend\" <<'__ADK_EOF__' || exit 1\n{data}\n__ADK_EOF__\n\
+                 chmod 700 \"$stage/adk-backend\" || exit 1\n\
+                 mv -fT \"$stage/adk-backend\" \"$D/adk-backend\" || exit 1\n"
+            ));
+        }
         // Nothing is published until every decode succeeds. Each rename is atomic.
         for (name, _) in files {
             script.push_str(&format!(
@@ -143,6 +151,11 @@ impl Config {
             ));
         }
         script.push_str("rmdir \"$stage/static\" \"$stage\" || exit 1\ntrap - EXIT\n");
+        script.push_str(if backend.is_some() {
+            "export ADK_RUST_PROXY=1\n"
+        } else {
+            "unset ADK_RUST_PROXY\n"
+        });
         script.push_str("exec bash --noprofile --norc \"$D/desktop.sh\"\n");
         script
     }
@@ -277,7 +290,7 @@ mod tests {
 
     #[test]
     fn script_is_ascii_with_unix_line_endings() {
-        let script = config().script();
+        let script = config().script(None);
         assert!(script.is_ascii() && !script.contains('\r'));
         assert!(script.starts_with("D=\"$HOME/.cache/agent-deck-preview\"\n"));
         assert!(script.ends_with("\"$D/desktop.sh\"\n"));
@@ -293,7 +306,7 @@ mod tests {
         let mut cfg = config();
         cfg.agent_deck = "~/test bin/agent-deck".into();
         cfg.profile = Some("team's project".into());
-        let script = cfg.script();
+        let script = cfg.script(None);
         let (deployment, _) = script.split_once("exec bash --noprofile").unwrap();
         let check = r#"
 set -e

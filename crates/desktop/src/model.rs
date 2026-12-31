@@ -21,7 +21,7 @@ pub struct Notice {
     pub session: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     /// Full address, including the login token.
     pub url: Url,
@@ -30,10 +30,22 @@ pub struct Target {
     pub proxy: bool,
 }
 
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("origin", &self.url.origin().ascii_serialization())
+            .field("proxy", &self.proxy)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Notify(Notice),
     Show(Target),
+    /// Reconcile an existing window without stealing focus or opening a hidden one.
+    Recover(Target),
+    CancelSwitch,
 }
 
 /// Tray contents. Compared with the previous one, so an open menu is not replaced for nothing.
@@ -55,6 +67,7 @@ pub struct Model {
     web: Option<(u16, bool)>,
     web_error: Option<String>,
     web_error_shown: bool,
+    last_endpoint: Option<(u16, bool)>,
     /// An Open that arrived before the web UI. The outer None means nothing is waiting.
     pending: Option<Option<String>>,
 }
@@ -65,14 +78,19 @@ impl Model {
     /// `ports` are the only ones the web UI may announce. Opens the window once it is ready.
     pub fn new(ports: Vec<u16>, token: Option<String>) -> Self {
         Self {
-            tracker: Tracker::default(),
+            tracker: crate::settings::tracker(),
             token,
             ports,
             web: None,
             web_error: None,
             web_error_shown: false,
+            last_endpoint: None,
             pending: Some(None),
         }
+    }
+
+    pub fn start_hidden(&mut self) {
+        self.pending = None;
     }
 
     pub fn handle(&mut self, action: Action, now: Instant) -> Vec<Effect> {
@@ -89,38 +107,55 @@ impl Model {
 
     fn update(&mut self, update: Update, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let previous = self.web;
         match &update {
-            Update::Event(Event::WebReady { port, mode }) => {
-                if self.ports.contains(port) {
-                    self.web = Some((*port, mode == "proxy"));
-                    self.web_error = None;
-                    if let Some(session) = self.pending.take() {
-                        effects.extend(self.open(session));
-                    }
+            Update::Event(Event::WebReady { port, mode }) if self.ports.contains(port) => {
+                let next = (*port, mode == "proxy");
+                let recovering = self.last_endpoint.is_some() && previous != Some(next);
+                self.web = Some(next);
+                self.last_endpoint = Some(next);
+                self.web_error = None;
+                self.web_error_shown = false;
+                if let Some(session) = self.pending.take() {
+                    effects.extend(self.open(session));
+                } else if recovering {
+                    effects.push(Effect::Recover(self.target(next, None)));
                 }
             }
             Update::Event(Event::WebFail(detail)) => {
                 self.web = None;
                 let error = web_error(detail);
-                if !self.web_error_shown || self.pending.is_some() {
+                if !self.web_error_shown {
                     self.web_error_shown = true;
-                    self.pending = None;
                     effects.push(notice(
                         "Agent Deck 視窗無法開啟",
-                        &format!("{error}\n（等待通知仍正常運作）"),
+                        &format!("{error}\n正在等待重新連線。"),
                     ));
                 }
                 self.web_error = Some(error);
             }
             Update::Event(Event::WebDown(_)) => {
                 self.web = None;
-                self.web_error = Some("agent-deck web 停止了，30 秒內自動重啟".into());
+                self.web_error = Some("agent-deck web 停止了，等待自動重啟".into());
+            }
+            Update::Event(Event::Log(message))
+                if previous.is_some_and(|(_, proxy)| proxy)
+                    && matches!(
+                        message.split_whitespace().next(),
+                        Some("PROXY_DOWN" | "PROXY_FAIL")
+                    ) =>
+            {
+                self.web = None;
+                self.web_error = Some("桌面代理已停止，等待重新連線".into());
             }
             Update::Down(_) => {
                 self.web = None;
                 self.web_error = None;
             }
             _ => {}
+        }
+        if previous.is_some() && self.web != previous {
+            effects.insert(0, Effect::CancelSwitch);
         }
         if let Some(notification) = update.apply_to(&mut self.tracker, now) {
             effects.push(Effect::Notify(describe(&notification)));
@@ -129,14 +164,21 @@ impl Model {
     }
 
     fn open(&mut self, session: Option<String>) -> Vec<Effect> {
-        let Some((port, proxy)) = self.web else {
-            self.pending = Some(session);
+        let Some(endpoint) = self.web else {
+            // A tray activation must not erase a more specific notification click.
+            if session.is_some() || self.pending.is_none() {
+                self.pending = Some(session);
+            }
             let reason = self.web_error.as_deref().or(self.tracker.last_error());
             return vec![match reason {
                 Some(error) => notice("Agent Deck 視窗還無法開啟", error),
                 None => notice("Agent Deck Preview", "Web 介面啟動中，好了會自動開啟視窗…"),
             }];
         };
+        vec![Effect::Show(self.target(endpoint, session))]
+    }
+
+    fn target(&self, (port, proxy): (u16, bool), session: Option<String>) -> Target {
         let mut url = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid base URL");
         if let Some(id) = &session {
             // Encodes the id, so it cannot add path segments or a query.
@@ -148,11 +190,11 @@ impl Model {
         if let Some(token) = &self.token {
             url.query_pairs_mut().append_pair("token", token);
         }
-        vec![Effect::Show(Target {
+        Target {
             url,
             session,
             proxy,
-        })]
+        }
     }
 
     pub fn tray(&self) -> Tray {
@@ -364,14 +406,25 @@ mod tests {
     }
 
     #[test]
-    fn web_failure_is_reported_once_until_the_user_asks_again() {
+    fn web_failure_is_reported_once_per_outage_and_keeps_pending() {
         let mut m = model();
         let effects = feed(&mut m, "WEB FAIL PORT_IN_USE 50002");
         assert!(noticed(&effects).body.starts_with("連接埠 50002 已被占用"));
         assert_eq!(feed(&mut m, "WEB FAIL PORT_IN_USE 50002"), []);
         let effects = open(&mut m, "x");
         assert_eq!(noticed(&effects).body, "連接埠 50002 已被占用");
-        assert_eq!(feed(&mut m, "WEB FAIL TIMEOUT").len(), 1);
+        assert_eq!(feed(&mut m, "WEB FAIL TIMEOUT"), []);
+        m.handle(Action::Open(None), Instant::now());
+        assert_eq!(
+            shown(&feed(&mut m, "WEB READY 50001 proxy"))
+                .session
+                .as_deref(),
+            Some("x")
+        );
+        assert!(matches!(
+            feed(&mut m, "WEB FAIL TIMEOUT").as_slice(),
+            [Effect::CancelSwitch, Effect::Notify(_)]
+        ));
     }
 
     #[test]
@@ -411,5 +464,27 @@ mod tests {
         let mut m = model();
         feed(&mut m, &format!("ERR {}", "🙂".repeat(200)));
         assert!(m.tray().tooltip.encode_utf16().count() <= 127);
+    }
+
+    #[test]
+    fn proxy_loss_and_mode_changes_are_reconciled() {
+        let mut m = model();
+        feed(&mut m, "WEB READY 50001 proxy");
+        assert_eq!(feed(&mut m, "LOG PROXY_DOWN exit"), [Effect::CancelSwitch]);
+        assert!(noticed(&open(&mut m, "build")).body.contains("代理"));
+        feed(&mut m, "WEB FAIL TIMEOUT");
+        let effects = feed(&mut m, "WEB READY 50002 direct");
+        assert_eq!(shown(&effects).url.path(), "/s/build");
+        assert!(!format!("{effects:?}").contains(TOKEN));
+        assert!(matches!(feed(&mut m,"WEB READY 50001 proxy").as_slice(),
+            [Effect::CancelSwitch, Effect::Recover(target)] if target.proxy));
+    }
+
+    #[test]
+    fn background_has_no_initial_show() {
+        let mut m = model();
+        m.start_hidden();
+        assert!(feed(&mut m, "WEB READY 50001 proxy").is_empty());
+        assert_eq!(shown(&open(&mut m, "x")).url.path(), "/s/x");
     }
 }

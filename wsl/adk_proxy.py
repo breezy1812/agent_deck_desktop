@@ -2249,10 +2249,31 @@ async def main():
         with open(args.token_file, "r", encoding="utf-8") as f:
             State.token = f.read().strip()
     host, port = split_hostport(args.listen)
-    server = await asyncio.start_server(handle, host, port, limit=HEAD_LIMIT)
-    log("adk_proxy %s listening on %s:%d -> %s:%d" % ((VERSION, host, port) + State.upstream))
+    # The compatibility server binds its own ephemeral loopback socket first.
+    # The frontend owns the public preview port and preserves Host / Origin.
+    rust = os.environ.get("ADK_RUST_PROXY") == "1"
+    server = await asyncio.start_server(handle, host, 0 if rust else port, limit=HEAD_LIMIT)
     async with server:
-        await server.serve_forever()
+        if not rust:
+            log("adk_proxy %s listening on %s:%d -> %s:%d" % ((VERSION, host, port) + State.upstream))
+            await server.serve_forever()
+            return
+        upstream = server.sockets[0].getsockname()[1]
+        child = await asyncio.create_subprocess_exec(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "adk-backend"),
+            "--listen", args.listen, "--upstream", "127.0.0.1:%d" % upstream,
+            "--static", State.static_dir, "--parent-pid", str(os.getpid()),
+            "--token-file", args.token_file, "--app-version", VERSION)
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, child.terminate)
+        try:
+            status = await child.wait()
+            log("Rust frontend exited (%s)" % status)
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+            if child.returncode is None:
+                child.terminate()
+                await child.wait()
 
 
 if __name__ == "__main__":

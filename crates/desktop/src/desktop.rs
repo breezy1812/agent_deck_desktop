@@ -10,7 +10,7 @@ use crate::{
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    sync::mpsc::{Receiver, Sender},
+    sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 use tauri::{
@@ -26,6 +26,7 @@ pub enum Message {
     Do(Action),
     /// The mock page finished loading. Only the smoke test cares.
     PageReady,
+    SwitchFinished(Box<SwitchResult>),
     /// Reported instead of opening the default browser. Smoke test only.
     External(String),
     /// A new window is about to show a page. Smoke test only.
@@ -65,6 +66,10 @@ pub struct Smoke {
 
 /// Every way a page opens a link. Only the chat page belongs to the preview.
 const SMOKE_LINKS: &str = "
+    if (localStorage.getItem('adk.pvWidth') === '527') {
+        localStorage.setItem('unlisted','ignore')
+        localStorage.setItem('adk.pvWidth','528')
+    }
     const w = window.open(); w.opener = null; w.location.href = 'https://example.com/blank-first'
     window.open('https://example.com/direct', '_blank', 'noopener')
     window.open('/__adk/chat', 'adk-chat')
@@ -72,9 +77,90 @@ const SMOKE_LINKS: &str = "
     document.body.append(a); a.click(); a.remove()
     location.href = 'https://example.com/scripted'";
 
+struct Switch {
+    ticket: u64,
+    window: WebviewWindow,
+    target: Target,
+    before: Url,
+}
+
+pub struct SwitchResult {
+    request: Switch,
+    confirmed: bool,
+}
+
+struct Switches {
+    ticket: u64,
+    queue: Sender<Switch>,
+}
+
+impl Switches {
+    fn new(sender: Sender<Message>, token: Option<String>) -> Self {
+        let (queue, jobs) = mpsc::channel::<Switch>();
+        std::thread::spawn(move || {
+            // One worker serializes commands. A newer click replaces queued work.
+            let mut next = None;
+            while let Some(mut job) = next.take().or_else(|| jobs.recv().ok()) {
+                if let Some(last) = jobs.try_iter().last() {
+                    job = last;
+                }
+                let listening = token
+                    .as_deref()
+                    .zip(job.target.session.as_deref())
+                    .is_some_and(|(key, id)| ask_page(&job.target.url, key, id).unwrap_or(0) > 0);
+                let mut confirmed = false;
+                if listening {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        match jobs.recv_timeout(Duration::from_millis(80)) {
+                            Ok(newer) => {
+                                next = Some(newer);
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        if let Ok(current) = job.window.url() {
+                            if at_session(&current, &job.target.url) {
+                                confirmed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if next.is_none()
+                    && sender
+                        .send(Message::SwitchFinished(Box::new(SwitchResult {
+                            request: job,
+                            confirmed,
+                        })))
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self { ticket: 0, queue }
+    }
+}
+
+fn at_session(current: &Url, target: &Url) -> bool {
+    current.origin() == target.origin() && current.path() == target.path()
+}
+
+fn resume_url(current: &Url, target: &Url) -> Url {
+    let mut url = target.clone();
+    // Only carry the session path across origins, never query parameters or fragments.
+    if current.path().starts_with("/s/") {
+        url.set_path(current.path());
+    }
+    url
+}
+
 impl Desktop {
     /// Runs until Quit, then stops the source before leaving the application.
     pub fn run(mut self, mut model: Model, source: Source, messages: Receiver<Message>) {
+        let mut switches = Switches::new(self.sender.clone(), self.token.take());
         let mut toaster = None;
         if self.smoke.is_none() {
             match Toaster::new() {
@@ -93,6 +179,32 @@ impl Desktop {
         for message in messages {
             let action = match message {
                 Message::Do(action) => action,
+                Message::SwitchFinished(result) => {
+                    let SwitchResult { request, confirmed } = *result;
+                    if request.ticket != switches.ticket {
+                        continue;
+                    }
+                    if self.smoke.is_some() {
+                        if confirmed {
+                            println!("Watcher, notification click and session switch work");
+                        } else {
+                            eprintln!("No in-page switch confirmation");
+                        }
+                        let _ = self.sender.send(Message::Quit(i32::from(!confirmed)));
+                    } else if !confirmed {
+                        // Never replace a different session chosen during the wait.
+                        if request.window.url().is_ok_and(|url| {
+                            at_session(&url, &request.before)
+                                && !at_session(&url, &request.target.url)
+                        }) {
+                            crate::settings::log("session switch fallback");
+                            if request.window.navigate(request.target.url).is_err() {
+                                crate::settings::log("session navigation failed");
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Message::PageReady => {
                     self.page_ready();
                     continue;
@@ -110,12 +222,28 @@ impl Desktop {
                     break;
                 }
             };
+            if matches!(&action, Action::Update(adk_watcher::Update::Down(_))) {
+                crate::settings::log("watcher disconnected");
+            }
             for effect in model.handle(action, Instant::now()) {
                 match effect {
                     Effect::Notify(notice) => self.notify(&mut toaster, notice),
+                    Effect::CancelSwitch => switches.ticket += 1,
+                    Effect::Recover(target) => {
+                        if let Some(window) = self.app.get_webview_window(WINDOW) {
+                            if let Ok(current) = window.url() {
+                                if current.origin() != target.url.origin()
+                                    && window.navigate(resume_url(&current, &target.url)).is_err()
+                                {
+                                    crate::settings::log("web recovery failed");
+                                }
+                            }
+                        }
+                    }
                     Effect::Show(target) => {
-                        if let Err(error) = self.show(&target) {
-                            eprintln!("Could not open the window: {error}");
+                        if self.show(&target, &mut switches).is_err() {
+                            crate::settings::log("could not open window");
+                            eprintln!("Could not open the window");
                         }
                     }
                 }
@@ -146,21 +274,31 @@ impl Desktop {
         }
     }
 
-    fn show(&self, target: &Target) -> tauri::Result<()> {
+    fn show(&self, target: &Target, switches: &mut Switches) -> tauri::Result<()> {
         let Some(window) = self.app.get_webview_window(WINDOW) else {
             return self.build_window(&target.url);
         };
-        if let Some(session) = &target.session {
-            // Prefer switching inside the page: a reload would lose unsent input.
-            let switched = target.proxy
-                && self
-                    .token
-                    .as_deref()
-                    .is_some_and(|token| ask_page(&target.url, token, session).unwrap_or(0) > 0);
-            if let (Some(_), true) = (&self.smoke, switched) {
-                self.expect_path(window.clone(), target.url.path().to_owned());
-            }
-            if !switched {
+        let current = window.url()?;
+        if current.origin() != target.url.origin() {
+            switches.ticket += 1;
+            window.navigate(if target.session.is_some() {
+                target.url.clone()
+            } else {
+                resume_url(&current, &target.url)
+            })?;
+        } else if target.session.is_some() {
+            switches.ticket += 1;
+            if !target.proxy
+                || switches
+                    .queue
+                    .send(Switch {
+                        ticket: switches.ticket,
+                        window: window.clone(),
+                        target: target.clone(),
+                        before: current,
+                    })
+                    .is_err()
+            {
                 window.navigate(target.url.clone())?;
             }
         }
@@ -236,6 +374,12 @@ impl Desktop {
             let sender = self.sender.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));
+                if !crate::settings::smoke_saved() {
+                    eprintln!("WebView2 settings restore/write test failed");
+                    let _ = sender.send(Message::Quit(1));
+                    return;
+                }
+                println!("WebView2 preferences restored and saved");
                 println!("External links leave the preview, own pages open in a window");
                 let _ = sender.send(Message::Quit(0));
             });
@@ -243,23 +387,6 @@ impl Desktop {
             eprintln!("Unexpected links: {:?}, {}", smoke.links, smoke.popups);
             let _ = self.sender.send(Message::Quit(1));
         }
-    }
-
-    /// Finish the smoke test once the page has switched without being reloaded.
-    fn expect_path(&self, window: WebviewWindow, path: String) {
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            for _ in 0..100 {
-                if window.url().is_ok_and(|url| url.path() == path) {
-                    println!("Watcher, notification click and session switch work");
-                    let _ = sender.send(Message::Quit(0));
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            eprintln!("The page did not switch to {path}");
-            let _ = sender.send(Message::Quit(1));
-        });
     }
 }
 
@@ -312,9 +439,22 @@ fn ask_page(url: &Url, token: &str, session: &str) -> io::Result<u64> {
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
-    let mut response = String::new();
-    stream.take(64 * 1024).read_to_string(&mut response)?;
-    Ok(clients(&response))
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut bytes = Vec::new();
+    let mut buf = [0; 4096];
+    while bytes.len() < 65536 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let count = stream.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..count]);
+    }
+    Ok(clients(&String::from_utf8_lossy(&bytes)))
 }
 
 fn clients(response: &str) -> u64 {
@@ -334,6 +474,16 @@ fn clients(response: &str) -> u64 {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn recovery_only_preserves_the_session_path() {
+        let old = Url::parse("http://127.0.0.1:50002/s/a%2Fb?token=old#x").unwrap();
+        let new = Url::parse("http://127.0.0.1:50001/?token=new").unwrap();
+        let resume = resume_url(&old, &new);
+        assert_eq!(resume.as_str(), "http://127.0.0.1:50001/s/a%2Fb?token=new");
+        assert!(!at_session(&old, &resume));
+        assert!(at_session(&resume, &resume));
+    }
 
     #[test]
     fn menu_ids_cannot_be_confused_with_sessions() {

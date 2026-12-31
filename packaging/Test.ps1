@@ -1,0 +1,55 @@
+# Exercise the distribution with dummy binaries. All shortcuts stay in the temporary tree.
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$root = Split-Path -Parent $PSScriptRoot
+$temp = Join-Path $PSScriptRoot ('test-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($temp) | Out-Null
+try {
+    foreach ($rel in 'packaging\Build.ps1','packaging\Install.ps1','packaging\README.md','LICENSE','VERSION','docs\rust-preview.md',
+        'preview\server.py','preview\demo-agent-deck.py','preview\sessions.json','preview\index.html',
+        'wsl\static\desktop.css','wsl\static\desktop.js','wsl\static\chat.html','wsl\static\appearance.js') {
+        $dest = Join-Path $temp $rel
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $dest)) | Out-Null
+        [IO.File]::Copy((Join-Path $root $rel), $dest)
+    }
+    $backend = Join-Path $temp 'crates\backend\target\release'
+    [IO.Directory]::CreateDirectory($backend) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $backend 'adk-backend'), 'test linux binary')
+    $loader = Join-Path $temp 'target\release\build\webview2-com-sys-123\out\x64'
+    [IO.Directory]::CreateDirectory($loader) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $loader 'WebView2Loader.dll'), 'test')
+    [IO.File]::WriteAllText((Join-Path $temp 'target\release\adk-preview.exe'), 'first')
+    $zip = & (Join-Path $temp 'packaging\Build.ps1')
+    # Exercise replacing an earlier ZIP.
+    $zip = & (Join-Path $temp 'packaging\Build.ps1')
+    $folder = Join-Path $temp 'extracted'
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $folder)
+    $install = Join-Path $folder 'Install.ps1'
+    $sandbox = Join-Path $folder '.sandbox'
+    $menu = Join-Path $sandbox 'Menu\Agent Deck Preview.lnk'
+    $login = Join-Path $sandbox 'Startup\Agent Deck Preview.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    & $install -Sandbox
+    if ((Test-Path $login) -or ![IO.File]::Exists($menu)) { throw 'Wrong first install shortcuts' }
+    [IO.File]::WriteAllText((Join-Path $folder 'adk-preview.exe'), 'second')
+    & $install -Sandbox -Demo -Startup
+    if ($shell.CreateShortcut($login).Arguments -ne '--background --wsl') { throw 'Wrong startup arguments' }
+    if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'second') { throw 'Update failed' }
+    & $install -Sandbox -Rollback
+    if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'first') { throw 'Rollback failed' }
+    # Partial packages must leave the selected application and fallback intact.
+    [IO.File]::Delete((Join-Path $folder 'preview\index.html'))
+    $failed = $false
+    try { & $install -Sandbox } catch { $failed = $_.Exception.Message -like 'Incomplete package*' }
+    if (!$failed -or [IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'first') { throw 'Invalid upgrade changed the active version' }
+    & $install -Sandbox -Rollback
+    if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'second') { throw 'Lost rollback version' }
+    & $install -Sandbox -Uninstall
+    if ((Test-Path $menu) -or (Test-Path $login) -or (Test-Path (Join-Path $sandbox 'Programs\AgentDeckPreview'))) { throw 'Removal failed' }
+    Write-Output 'Package, install, update, startup, rollback and uninstall passed in sandbox.'
+} finally {
+    $actual = (Resolve-Path -LiteralPath $temp).Path
+    if ((Split-Path -Parent $actual) -eq $PSScriptRoot -and (Split-Path -Leaf $actual) -match '^test-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $actual -Recurse -Force
+    }
+}

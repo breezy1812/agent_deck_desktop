@@ -19,11 +19,8 @@ impl Fixture {
         }
         let mut fixture = Self(
             command
-                .args([
-                    "-I",
-                    "-B",
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../preview/server.py"),
-                ])
+                .args(["-I", "-B"])
+                .arg(crate::source::asset("preview/server.py")?)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?,

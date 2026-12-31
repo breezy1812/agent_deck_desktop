@@ -4,6 +4,7 @@ mod browser;
 mod desktop;
 mod fixture;
 mod model;
+mod settings;
 mod source;
 mod toast;
 
@@ -29,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let quit = sender.clone();
     let app = builder
         .setup(move |app| {
+            settings::init(smoke, options.migrate)?;
             let mut source = Source::start(&options)?;
             let updates = std::mem::replace(&mut source.updates, mpsc::channel().1);
             let forward = sender.clone();
@@ -74,7 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(tray)
             };
 
-            let model = Model::new(source.ports.clone(), source.token.clone());
+            let mut model = Model::new(source.ports.clone(), source.token.clone());
+            if options.background {
+                model.start_hidden();
+            }
             let desktop = Desktop {
                 app: app.handle().clone(),
                 sender,
@@ -98,6 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Normally already done. Bounded, because that thread may be waiting for this one.
             let _ = quit.send(Message::Quit(0));
             let _ = stopped.recv_timeout(Duration::from_secs(3));
+            if smoke {
+                settings::finish_smoke();
+            }
         }
     });
     Ok(())

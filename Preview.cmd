@@ -16,6 +16,7 @@ set "PATH=%CD%\target\debug;%PATH%"
 rem Leave through labels: PowerShell sees "exit /b 1" inside parentheses as success.
 if /i "%~1"=="--test" goto test
 if /i "%~1"=="--test-wsl" goto test_wsl
+if /i "%~1"=="--test-backend" goto test_backend
 target\debug\adk-preview.exe %* && exit /b 0
 pause
 exit /b 1
@@ -30,4 +31,8 @@ exit /b 0
 :test_wsl
 cargo test --locked -p adk-watcher -- --ignored || exit /b 1
 target\debug\adk-preview.exe --smoke --wsl || exit /b 1
+exit /b 0
+
+:test_backend
+target\debug\adk-preview.exe --smoke --wsl --rust-proxy || exit /b 1
 exit /b 0
