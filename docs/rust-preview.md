@@ -8,14 +8,18 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 
 - 雙擊 Preview.cmd 會建置並開啟預覽。點視窗的關閉按鈕後，從系統匣開啟或選「結束預覽」。開發期間請保留命令列視窗。
 - 在 PowerShell 執行 `.\Preview.cmd --test` 可執行格式檢查、Python 測試、Rust 測試和隱藏的 WebView2 載入測試。首次建置需要下載 Cargo 套件。
-- 執行 `.\Preview.cmd --test-wsl` 可測試 WSL watcher。需要預設的 WSL 發行版，以及其中的 bash、python3 和 tmux。測試使用假的 agent-deck，不需要安裝正式版。
-- 只有測試資料。選取 Review changes 或 Build desktop，可切換範例內容。沒有 SSH、真正的終端機、檔案預覽或 Windows 通知。每次啟動的連接埠不同，網頁偏好設定可能不會保留。
+- `.\Preview.cmd --wsl` 會透過 WSL watcher 和代理執行假的 agent-deck（preview/demo-agent-deck.py）。Build desktop 每 10 秒在執行中與等待中之間切換，可用來測試通知和點擊跳轉。工作樹需位於本機磁碟，WSL 需將它掛載在 /mnt。
+- `.\Preview.cmd --wsl --profile <名稱>` 會改接 WSL 內真正的 agent-deck。它會為該 profile 另外啟動一個 agent-deck web，畫面中的操作會影響真實 session，請使用測試 profile。此模式尚未驗證。
+- 執行 `.\Preview.cmd --test-wsl` 可測試 WSL watcher，以及從通知到切換 session 的流程（以模擬點擊代替真正的 Windows 通知）。需要預設的 WSL 發行版，以及其中的 bash、python3 和 tmux。測試使用假的 agent-deck，不需要安裝正式版。
+- 未加 `--wsl` 時只有固定的測試資料，沒有 SSH、真正的終端機或檔案預覽。每次啟動的連接埠不同，網頁偏好設定可能不會保留。各模式共用單一執行個體，切換前請先結束預覽。
 
 ## 隔離方式
 
 - crates/core 是無 I/O 的事件解析與等待通知規則。測試使用合成的 watcher 輸出。
-- crates/watcher 透過 wsl.exe 執行 wsl/desktop.sh，負責重連、看門狗和結束程序。預覽程式尚未使用它。它拒絕正式版的 WSL 目錄與 8440、8441 埠。整合測試各自使用 ~/.cache/adk-watcher-test 下的獨立目錄和隨機埠，結束後刪除。
-- crates/desktop 只啟動同一工作樹的 preview/server.py。Python 以隔離模式執行，綁定 127.0.0.1 的隨機埠。Rust 只接受該程序輸出的本機 URL，並排除 8440、8441。預覽程式不呼叫 WSL、不讀正式版 token 或設定、不建立捷徑。
+- crates/watcher 透過 wsl.exe 執行 wsl/desktop.sh，負責重連、看門狗和結束程序。預覽程式只在 `--wsl` 模式使用它，並放在 ~/.cache/agent-deck-preview（自動測試用 ~/.cache/adk-watcher/smoke）。它拒絕正式版的 WSL 目錄與 8440、8441 埠。整合測試各自使用 ~/.cache/adk-watcher-test 下的獨立目錄和隨機埠，結束後刪除。
+- crates/desktop 只啟動同一工作樹的 preview/server.py。Python 以隔離模式執行，綁定 127.0.0.1 的隨機埠。Rust 只接受該程序輸出的本機 URL，並排除 8440、8441。預設模式不呼叫 WSL。所有模式都不讀正式版 token 或設定、不建立捷徑。
+- `--wsl` 每次啟動會產生新的 token 和隨機埠。代理是真的，所以使用量等面板可能讀取 WSL 使用者的本機資料。
+- Windows 通知需要在 HKCU\Software\Classes\AppUserModelId\dev.agentdeck.desktop.preview 寫入顯示名稱。結束預覽時會清除已送出的通知，這個機碼會保留。
 - 視窗僅允許同源導覽，拒絕彈出新視窗。預覽 WebView 沒有獲授 Tauri 命令權限。結束時關閉子程序 stdin，逾時只回收自己建立的子程序。
 - preview/sessions.json 同時供 Rust 系統匣和 Python 模擬 API 使用。靜態資源來自此工作樹的 wsl/static。模擬頁面只重建部分上游 DOM，無法證明所有上游介面均相容。
 
@@ -28,5 +32,5 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 ## 切換正式版前
 
 1. 已完成：以獨立 WSL 目錄和假 agent-deck 指令驗證部署、程序清理、斷線與重啟（crates/watcher）。
-2. 將 watcher 接上預覽程式和通知點擊跳轉，驗證登入、終端機輸入、剪貼簿、下載、快捷鍵、外部視窗和設定遷移。
+2. watcher、通知和點擊跳轉已接上預覽程式。仍需用測試 profile 驗證真正的 agent-deck，包括登入、終端機輸入、剪貼簿、下載、快捷鍵、外部視窗和設定遷移。
 3. 加入安裝與升級測試，確認可回到舊版後再切換。

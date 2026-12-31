@@ -1,0 +1,415 @@
+//! What the desktop should do, without doing it: no windows, tray, network or threads.
+
+use adk_core::{Event, Notification, NotificationKind, Session, Tracker};
+use adk_watcher::Update;
+use std::time::Instant;
+use tauri::Url;
+
+pub enum Action {
+    Update(Update),
+    /// Show the window, on this session if given.
+    Open(Option<String>),
+    TogglePause,
+    TestNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    /// Opened by a click. None shows the window as it is.
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Full address, including the login token.
+    pub url: Url,
+    pub session: Option<String>,
+    /// The proxy can ask an open page to switch sessions without reloading it.
+    pub proxy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Notify(Notice),
+    Show(Target),
+}
+
+/// Tray contents. Compared with the previous one, so an open menu is not replaced for nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tray {
+    pub tooltip: String,
+    pub status: String,
+    /// Session id (None cannot be opened) and label.
+    pub waiting: Vec<(Option<String>, String)>,
+    pub more: usize,
+    pub paused: bool,
+}
+
+pub struct Model {
+    tracker: Tracker,
+    token: Option<String>,
+    ports: Vec<u16>,
+    /// Port, and whether the proxy is serving it.
+    web: Option<(u16, bool)>,
+    web_error: Option<String>,
+    web_error_shown: bool,
+    /// An Open that arrived before the web UI. The outer None means nothing is waiting.
+    pending: Option<Option<String>>,
+}
+
+const MENU_ROWS: usize = 15;
+
+impl Model {
+    /// `ports` are the only ones the web UI may announce. Opens the window once it is ready.
+    pub fn new(ports: Vec<u16>, token: Option<String>) -> Self {
+        Self {
+            tracker: Tracker::default(),
+            token,
+            ports,
+            web: None,
+            web_error: None,
+            web_error_shown: false,
+            pending: Some(None),
+        }
+    }
+
+    pub fn handle(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+        match action {
+            Action::Update(update) => self.update(update, now),
+            Action::Open(session) => self.open(session),
+            Action::TogglePause => {
+                self.tracker.paused = !self.tracker.paused;
+                Vec::new()
+            }
+            Action::TestNotice => vec![notice("✅ 測試通知", "看到這則訊息，代表通知功能正常。")],
+        }
+    }
+
+    fn update(&mut self, update: Update, now: Instant) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match &update {
+            Update::Event(Event::WebReady { port, mode }) => {
+                if self.ports.contains(port) {
+                    self.web = Some((*port, mode == "proxy"));
+                    self.web_error = None;
+                    if let Some(session) = self.pending.take() {
+                        effects.extend(self.open(session));
+                    }
+                }
+            }
+            Update::Event(Event::WebFail(detail)) => {
+                self.web = None;
+                let error = web_error(detail);
+                if !self.web_error_shown || self.pending.is_some() {
+                    self.web_error_shown = true;
+                    self.pending = None;
+                    effects.push(notice(
+                        "Agent Deck 視窗無法開啟",
+                        &format!("{error}\n（等待通知仍正常運作）"),
+                    ));
+                }
+                self.web_error = Some(error);
+            }
+            Update::Event(Event::WebDown(_)) => {
+                self.web = None;
+                self.web_error = Some("agent-deck web 停止了，30 秒內自動重啟".into());
+            }
+            Update::Down(_) => {
+                self.web = None;
+                self.web_error = None;
+            }
+            _ => {}
+        }
+        if let Some(notification) = update.apply_to(&mut self.tracker, now) {
+            effects.push(Effect::Notify(describe(&notification)));
+        }
+        effects
+    }
+
+    fn open(&mut self, session: Option<String>) -> Vec<Effect> {
+        let Some((port, proxy)) = self.web else {
+            self.pending = Some(session);
+            let reason = self.web_error.as_deref().or(self.tracker.last_error());
+            return vec![match reason {
+                Some(error) => notice("Agent Deck 視窗還無法開啟", error),
+                None => notice("Agent Deck Preview", "Web 介面啟動中，好了會自動開啟視窗…"),
+            }];
+        };
+        let mut url = Url::parse(&format!("http://127.0.0.1:{port}/")).expect("valid base URL");
+        if let Some(id) = &session {
+            // Encodes the id, so it cannot add path segments or a query.
+            url.path_segments_mut()
+                .expect("http URLs have a path")
+                .clear()
+                .extend(["s", id]);
+        }
+        if let Some(token) = &self.token {
+            url.query_pairs_mut().append_pair("token", token);
+        }
+        vec![Effect::Show(Target {
+            url,
+            session,
+            proxy,
+        })]
+    }
+
+    pub fn tray(&self) -> Tray {
+        let waiting = self.tracker.waiting();
+        let (count, total) = (waiting.len(), self.tracker.total());
+        let status = if !self.tracker.connected() {
+            self.tracker.last_error().unwrap_or("連線中…").to_owned()
+        } else if self.tracker.paused {
+            format!("通知已暫停（{count} 個等待回覆）")
+        } else if count > 0 {
+            format!("{count} / {total} 個 session 等待你回覆")
+        } else {
+            format!("{total} 個 session，沒有等待中的")
+        };
+        Tray {
+            // Windows cuts tooltips at 127 UTF-16 units.
+            tooltip: limit(&format!("Agent Deck Preview · {status}"), 60),
+            status: limit(&status, 60),
+            waiting: waiting
+                .iter()
+                .take(MENU_ROWS)
+                .map(|s| (session_id(s), label(s)))
+                .collect(),
+            more: count.saturating_sub(MENU_ROWS),
+            paused: self.tracker.paused,
+        }
+    }
+}
+
+fn session_id(session: &Session) -> Option<String> {
+    (!session.id.is_empty()).then(|| session.id.clone())
+}
+
+fn label(session: &Session) -> String {
+    let mut parts = vec![limit(&session.title, 40)];
+    parts.extend(
+        [&session.tool, &session.group]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| limit(s, 30)),
+    );
+    parts.join(" · ")
+}
+
+fn notice(title: &str, body: &str) -> Effect {
+    Effect::Notify(Notice {
+        title: title.into(),
+        body: body.into(),
+        session: None,
+    })
+}
+
+fn describe(notification: &Notification) -> Notice {
+    let sessions = &notification.sessions;
+    let title = match (notification.kind, sessions.as_slice()) {
+        (NotificationKind::Initial, all) => format!("目前有 {} 個 session 等待你回覆", all.len()),
+        (NotificationKind::BecameWaiting, [one]) => {
+            format!("✅ {} 等待你回覆", limit(&one.title, 60))
+        }
+        (NotificationKind::BecameWaiting, all) => {
+            format!("✅ {} 個 session 等待你回覆", all.len())
+        }
+    };
+    let body = match sessions.as_slice() {
+        [one] if notification.kind == NotificationKind::BecameWaiting => {
+            let about: Vec<_> = [one.tool.as_str(), one.group.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            [about.join(" · "), one.path.clone()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        all => all
+            .iter()
+            .map(|s| format!("• {}", s.title))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    Notice {
+        title,
+        body: limit(&body, 250),
+        session: sessions.iter().find_map(session_id),
+    }
+}
+
+/// Wording for `WEB FAIL <code> <detail>`.
+fn web_error(detail: &str) -> String {
+    let (code, rest) = detail.split_once(' ').unwrap_or((detail, ""));
+    match code {
+        "PORT_IN_USE" => format!("連接埠 {rest} 已被占用"),
+        "TIMEOUT" => "agent-deck web 啟動逾時".into(),
+        "EXITED" => format!("agent-deck web 啟動失敗：{}", limit(rest, 120)),
+        _ => limit(detail, 140),
+    }
+}
+
+fn limit(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.into();
+    }
+    text.chars().take(max - 1).chain(['…']).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adk_core::parse_line;
+    use adk_watcher::Down;
+
+    const TOKEN: &str = "feedfacefeedfacefeedfacefeedface";
+
+    fn model() -> Model {
+        Model::new(vec![50001, 50002], Some(TOKEN.into()))
+    }
+
+    fn feed(model: &mut Model, line: &str) -> Vec<Effect> {
+        let update = Update::Event(parse_line(line).unwrap());
+        model.handle(Action::Update(update), Instant::now())
+    }
+
+    fn open(model: &mut Model, id: &str) -> Vec<Effect> {
+        model.handle(Action::Open(Some(id.into())), Instant::now())
+    }
+
+    fn shown(effects: &[Effect]) -> &Target {
+        match effects {
+            [Effect::Show(target)] => target,
+            other => panic!("expected one window, got {other:?}"),
+        }
+    }
+
+    fn noticed(effects: &[Effect]) -> &Notice {
+        match effects {
+            [Effect::Notify(notice)] => notice,
+            other => panic!("expected one notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opens_the_window_once_when_the_web_ui_is_ready() {
+        let mut m = model();
+        let effects = feed(&mut m, "WEB READY 50001 proxy");
+        let target = shown(&effects);
+        assert_eq!(
+            target.url.as_str(),
+            format!("http://127.0.0.1:50001/?token={TOKEN}")
+        );
+        assert!(target.proxy);
+        // A restarted web UI must not pull the window to the front.
+        assert_eq!(feed(&mut m, "WEB READY 50001 proxy"), []);
+    }
+
+    #[test]
+    fn ignores_ports_it_did_not_configure() {
+        let mut m = model();
+        assert_eq!(feed(&mut m, "WEB READY 8440 proxy"), []);
+        assert!(matches!(open(&mut m, "a")[..], [Effect::Notify(_)]));
+    }
+
+    #[test]
+    fn a_notification_click_leads_to_its_session() {
+        let mut m = model();
+        feed(&mut m, "WEB READY 50002");
+        feed(
+            &mut m,
+            r#"OK [{"id":"a/b?","title":"修正","status":"running"}]"#,
+        );
+        let effects = feed(
+            &mut m,
+            r#"OK [{"id":"a/b?","title":"修正","status":"waiting","tool":"claude","group":"work","path":"/src"}]"#,
+        );
+        let notice = noticed(&effects);
+        assert_eq!(notice.title, "✅ 修正 等待你回覆");
+        assert_eq!(notice.body, "claude · work\n/src");
+        let session = notice.session.clone();
+        let effects = m.handle(Action::Open(session), Instant::now());
+        let target = shown(&effects);
+        assert_eq!(target.url.path(), "/s/a%2Fb%3F");
+        assert_eq!(target.session.as_deref(), Some("a/b?"));
+        assert!(!target.proxy);
+    }
+
+    #[test]
+    fn grouped_notifications_open_the_first_session_with_an_id() {
+        let mut m = model();
+        let effects = feed(
+            &mut m,
+            r#"OK [{"title":"no id","status":"waiting"},{"id":"b","status":"waiting"}]"#,
+        );
+        let notice = noticed(&effects);
+        assert_eq!(notice.title, "目前有 2 個 session 等待你回覆");
+        assert_eq!(notice.body, "• no id\n• b");
+        assert_eq!(notice.session.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_click_while_disconnected_is_kept_until_the_web_ui_returns() {
+        let mut m = model();
+        feed(&mut m, "WEB READY 50001 proxy");
+        let down = Update::Down(Down::Stalled(Default::default()));
+        m.handle(Action::Update(down), Instant::now());
+        let effects = open(&mut m, "x");
+        assert!(noticed(&effects).body.contains("重新連線"));
+        let effects = feed(&mut m, "WEB READY 50001 proxy");
+        assert_eq!(shown(&effects).session.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn web_failure_is_reported_once_until_the_user_asks_again() {
+        let mut m = model();
+        let effects = feed(&mut m, "WEB FAIL PORT_IN_USE 50002");
+        assert!(noticed(&effects).body.starts_with("連接埠 50002 已被占用"));
+        assert_eq!(feed(&mut m, "WEB FAIL PORT_IN_USE 50002"), []);
+        let effects = open(&mut m, "x");
+        assert_eq!(noticed(&effects).body, "連接埠 50002 已被占用");
+        assert_eq!(feed(&mut m, "WEB FAIL TIMEOUT").len(), 1);
+    }
+
+    #[test]
+    fn tray_follows_the_sessions() {
+        let mut m = model();
+        assert_eq!(m.tray().status, "連線中…");
+        let rows: Vec<_> = (0..17)
+            .map(|i| {
+                format!(r#"{{"id":"s{i}","title":"t{i}","tool":"claude","status":"waiting"}}"#)
+            })
+            .collect();
+        feed(&mut m, &format!("OK [{}]", rows.join(",")));
+        let tray = m.tray();
+        assert_eq!(tray.waiting.len(), 15);
+        assert_eq!(tray.waiting[0], (Some("s0".into()), "t0 · claude".into()));
+        assert_eq!((tray.more, tray.paused), (2, false));
+        assert!(tray.tooltip.contains("17 / 17"));
+        m.handle(Action::TogglePause, Instant::now());
+        assert!(m.tray().paused && m.tray().status.contains("暫停"));
+        feed(&mut m, r#"OK [{"title":"only title","status":"waiting"}]"#);
+        assert_eq!(m.tray().waiting, [(None, "only title".into())]);
+        feed(&mut m, "ERR boom");
+        assert!(m.tray().status.contains("boom"));
+    }
+
+    #[test]
+    fn paused_updates_do_not_notify() {
+        let mut m = model();
+        m.handle(Action::TogglePause, Instant::now());
+        assert_eq!(feed(&mut m, r#"OK [{"id":"a","status":"waiting"}]"#), []);
+    }
+
+    #[test]
+    fn long_text_is_cut_at_characters() {
+        assert_eq!(limit("一二三", 3), "一二三");
+        assert_eq!(limit("一二三四", 3), "一二…");
+        let mut m = model();
+        feed(&mut m, &format!("ERR {}", "🙂".repeat(200)));
+        assert!(m.tray().tooltip.encode_utf16().count() <= 127);
+    }
+}
