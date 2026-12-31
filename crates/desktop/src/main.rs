@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let origin = url.origin();
             let mut tracker = Tracker::default();
             let snapshot = concat!("OK ", include_str!("../../../preview/sessions.json"));
-            tracker.apply(parse_line(snapshot)?, 0);
+            tracker.apply(parse_line(snapshot)?, std::time::Instant::now());
             let window =
                 WebviewWindowBuilder::new(app, "preview", WebviewUrl::External(url.clone()))
                     .title("Agent Deck Preview · 模擬資料")
