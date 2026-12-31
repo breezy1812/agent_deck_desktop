@@ -17,3 +17,6 @@ __pycache__/
 
 # 本機除錯紀錄（效能 trace 等，可能含 session 名稱與頁面內容）
 test_data/
+
+/target/
+/crates/desktop/gen/

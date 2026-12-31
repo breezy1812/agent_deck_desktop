@@ -1,0 +1,27 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+if exist "target\tools\cargo\bin\cargo.exe" (
+  set "CARGO_HOME=%CD%\target\tools\cargo"
+  set "RUSTUP_HOME=%CD%\target\tools\rustup"
+  set "PATH=%CD%\target\tools\cargo\bin;%CD%\target\mingw64\bin;%PATH%"
+)
+set "CARGO_BUILD_JOBS=4"
+cargo build --locked -p adk-preview || exit /b 1
+rustc -vV | findstr /c:"host: x86_64-pc-windows-gnu" >nul
+if not errorlevel 1 (
+  python -I -B preview\loader.py || exit /b 1
+)
+set "PATH=%CD%\target\debug;%PATH%"
+if /i "%~1"=="--test" (
+  cargo fmt --all --check || exit /b 1
+  python -I -B preview\test_server.py -v || exit /b 1
+  cargo test --workspace --locked || exit /b 1
+  target\debug\adk-preview.exe --smoke || exit /b 1
+  exit /b 0
+)
+target\debug\adk-preview.exe
+if errorlevel 1 (
+  pause
+  exit /b 1
+)

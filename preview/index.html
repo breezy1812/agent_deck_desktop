@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Agent Deck · Rust Preview</title>
+<script src="/__adk/appearance.js?v=preview"></script>
+<style>
+:root { --bg:#111823; --panel:#182230; --fg:#e0e8f3; --muted:#9facc2; --border:#304058; --accent:#7dcfff }
+:root[data-theme=light] { --bg:#f7f8fc; --panel:white; --fg:#23344a; --muted:#55637c; --border:#c8d1df; --accent:#006c86 }
+body { margin:0; font:15px/1.6 "Segoe UI",sans-serif; background:var(--bg); color:var(--fg) }
+.app { display:grid; grid-template-columns:min(32%,300px) 1fr; grid-template-rows:1fr auto; height:100vh }
+.sidebar,.term-wrap { display:flex; flex-direction:column; min-height:0; padding:18px; gap:14px }
+.sidebar,.footer,.session-chat,.session-terminal { background:var(--panel) }
+.side-head,.work-head { font-size:18px; font-weight:600 }
+.sess,button { color:inherit; background:transparent; cursor:pointer; border:0; border-radius:6px; padding:8px 12px }
+.sess { display:block; text-decoration:none; margin:6px 0 }
+.sess[aria-current=true], button[aria-pressed=true],button:hover { color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,transparent) }
+small { display:block; color:var(--muted) }
+.session-terminal,.session-chat { padding:22px; flex:1; border-radius:8px }
+.footer { grid-column:1/-1; display:flex; gap:12px; align-items:center; padding:8px 14px; font-size:13px }
+</style>
+<link rel="stylesheet" href="/__adk/desktop.css?v=preview">
+<script defer src="/__adk/desktop.js?v=preview"></script>
+</head>
+<body class="app">
+<aside class="sidebar">
+  <div class="side-head">Agent Deck <small>Rust 預覽版</small></div>
+  <nav class="side-list"></nav>
+</aside>
+<main class="term-wrap">
+  <div class="session-view-toggle">
+    <div class="work-head"></div>
+    <button id="term" aria-pressed="true">Terminal</button>
+    <button id="chat" aria-pressed="false">Chat</button>
+  </div>
+  <section class="session-terminal"><code></code><p>模擬終端機 · 未連線至 WSL</p></section>
+  <section class="session-chat" hidden><strong>模擬對話</strong><p></p></section>
+</main>
+<footer class="footer">僅使用範例資料</footer>
+<script>
+const $ = selector => document.querySelector(selector)
+function showChat(on) {
+  $('#term').setAttribute('aria-pressed', !on)
+  $('#chat').setAttribute('aria-pressed', on)
+  $('.session-terminal').hidden = on
+  $('.session-chat').hidden = !on
+}
+$('#term').onclick = () => showChat(false)
+$('#chat').onclick = () => showChat(true)
+showChat(localStorage.getItem('adk.split') === '1')
+fetch('/api/sessions').then(r => r.json()).then(sessions => {
+  if (location.pathname === '/') history.replaceState(null, '', '/s/' + sessions[0].id)
+  const links = sessions.map(s => {
+    const link = document.createElement('a')
+    link.className = 'sess'
+    link.href = '/s/' + s.id
+    link.dataset.rowKey = 's:' + s.id
+    link.textContent = s.title
+    link.appendChild(document.createElement('small')).textContent = s.tool + ' · ' + s.status
+    $('.side-list').appendChild(link)
+    return link
+  })
+  function select() {
+    links.forEach(link => link.setAttribute('aria-current', link.pathname === location.pathname))
+    const s = sessions.find(item => '/s/' + item.id === location.pathname)
+    if (!s) return
+    $('.work-head').textContent = s.title
+    $('.session-terminal code').textContent = '$ ' + s.tool + ' · ' + s.status
+    $('.session-chat p').textContent = s.status === 'waiting' ? '已完成程式碼檢查，等待回覆。' : '正在建置桌面程式。'
+  }
+  window.addEventListener('popstate', select)
+  select()
+  window.addEventListener('load', ready)
+  if (document.readyState === 'complete') ready()
+  function ready() {
+    if (window.__adkDesktop && links.length === 2 && $('.work-head').textContent &&
+        document.querySelector('link[rel=stylesheet]').sheet) {
+      document.title = 'Agent Deck Preview · Ready'
+    }
+  }
+})
+</script>
+</body>
+</html>

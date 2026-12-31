@@ -1,0 +1,7 @@
+{
+  "productName": "Agent Deck Preview",
+  "version": "0.1.0",
+  "identifier": "dev.agentdeck.desktop.preview",
+  "app": { "windows": [], "security": { "capabilities": [] } },
+  "bundle": { "active": false }
+}

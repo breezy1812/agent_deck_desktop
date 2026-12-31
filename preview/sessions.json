@@ -1,0 +1,4 @@
+[
+  {"id":"review","title":"Review changes","tool":"claude","status":"waiting"},
+  {"id":"build","title":"Build desktop","tool":"codex","status":"running"}
+]
