@@ -8,17 +8,25 @@ Windows x64 需要 WebView2 Runtime、可從 PATH 執行的 Python 3.7+，以及
 
 - 雙擊 Preview.cmd 會建置並開啟預覽。點視窗的關閉按鈕後，從系統匣開啟或選「結束預覽」。開發期間請保留命令列視窗。
 - 在 PowerShell 執行 `.\Preview.cmd --test` 可執行格式檢查、Python 測試、Rust 測試和隱藏的 WebView2 載入測試。首次建置需要下載 Cargo 套件。
+- 執行 `.\Preview.cmd --test-wsl` 可測試 WSL watcher。需要預設的 WSL 發行版，以及其中的 bash、python3 和 tmux。測試使用假的 agent-deck，不需要安裝正式版。
 - 只有測試資料。選取 Review changes 或 Build desktop，可切換範例內容。沒有 SSH、真正的終端機、檔案預覽或 Windows 通知。每次啟動的連接埠不同，網頁偏好設定可能不會保留。
 
 ## 隔離方式
 
 - crates/core 是無 I/O 的事件解析與等待通知規則。測試使用合成的 watcher 輸出。
-- crates/desktop 只啟動同一工作樹的 preview/server.py。Python 以隔離模式執行，綁定 127.0.0.1 的隨機埠。Rust 只接受該程序輸出的本機 URL，並排除 8440、8441。程式不呼叫 WSL、不讀正式版 token 或設定、不建立捷徑。
+- crates/watcher 透過 wsl.exe 執行 wsl/desktop.sh，負責重連、看門狗和結束程序。預覽程式尚未使用它。它拒絕正式版的 WSL 目錄與 8440、8441 埠。整合測試各自使用 ~/.cache/adk-watcher-test 下的獨立目錄和隨機埠，結束後刪除。
+- crates/desktop 只啟動同一工作樹的 preview/server.py。Python 以隔離模式執行，綁定 127.0.0.1 的隨機埠。Rust 只接受該程序輸出的本機 URL，並排除 8440、8441。預覽程式不呼叫 WSL、不讀正式版 token 或設定、不建立捷徑。
 - 視窗僅允許同源導覽，拒絕彈出新視窗。預覽 WebView 沒有獲授 Tauri 命令權限。結束時關閉子程序 stdin，逾時只回收自己建立的子程序。
 - preview/sessions.json 同時供 Rust 系統匣和 Python 模擬 API 使用。靜態資源來自此工作樹的 wsl/static。模擬頁面只重建部分上游 DOM，無法證明所有上游介面均相容。
 
+## Watcher 的使用限制
+
+- 部署目錄只接受 `.cache/agent-deck-preview`、`.cache/adk-watcher/<名稱>` 或測試專用的 `.cache/adk-watcher-test/<名稱>`。不同發行版也請使用不同名稱。Windows 暫存目錄中的空白鎖檔會保留，程序結束時作業系統會釋放鎖定。
+- 部署前會檢查實際路徑與符號連結。所有檔案解碼成功後才逐檔替換。若替換途中中斷，可能同時存在兩個版本的檔案，下一次部署會重新寫入。
+- `Watcher::stop()` 立即傳回背景執行緒的 handle。離開應用程式或重用同一目錄前，請在背景呼叫 `join()`，等待 Windows 端回收 wsl.exe。直接丟棄 watcher 只會要求停止。WSL 內的程序會在下次寫入時自行清理。
+
 ## 切換正式版前
 
-1. 以獨立 WSL 目錄、測試 profile 和假 agent-deck 指令驗證部署、程序清理、斷線與重啟。不可重用正式 PID 檔。
-2. 接上實際 watcher 和通知點擊跳轉，驗證登入、終端機輸入、剪貼簿、下載、快捷鍵、外部視窗和設定遷移。
+1. 已完成：以獨立 WSL 目錄和假 agent-deck 指令驗證部署、程序清理、斷線與重啟（crates/watcher）。
+2. 將 watcher 接上預覽程式和通知點擊跳轉，驗證登入、終端機輸入、剪貼簿、下載、快捷鍵、外部視窗和設定遷移。
 3. 加入安裝與升級測試，確認可回到舊版後再切換。

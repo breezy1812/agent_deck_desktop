@@ -20,6 +20,10 @@ if /i "%~1"=="--test" (
   target\debug\adk-preview.exe --smoke || exit /b 1
   exit /b 0
 )
+if /i "%~1"=="--test-wsl" (
+  cargo test --locked -p adk-watcher -- --ignored || exit /b 1
+  exit /b 0
+)
 target\debug\adk-preview.exe
 if errorlevel 1 (
   pause
