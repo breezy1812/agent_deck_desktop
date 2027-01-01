@@ -140,6 +140,10 @@ while :; do
   out=${out//$'\r'/}
   out=${out//$'\n'/}
   if [ "$rc" -eq 0 ]; then
+    # answered, but background jobs are left: find out whether it is waiting for them
+    if [[ $out == *'"background-work"'* ]]; then
+      marked=$(printf '%s' "$out" | timeout 15 python3 "$D/adk_proxy.py" --mark-background 2>/dev/null) && [ -n "$marked" ] && out=$marked
+    fi
     say "OK $out"
   else
     err=$(oneline "$RUN/list.err" 400)

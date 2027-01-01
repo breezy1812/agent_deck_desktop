@@ -771,3 +771,8 @@ html.adk-simple:not([data-theme="light"]) .rightrail :is(.card, .rail-card, sect
 
 /* agent-deck gives the bar a height of 56px in a shorter row, so it covers the headings below it */
 html.adk-desktop .app > .topbar { height: auto; min-height: 0; }
+
+/* ---------- answered, but waiting for background jobs or another agent ---------- */
+.sidebar .titleline > .dot[data-adk-hold] { background: transparent !important; box-shadow: inset 0 0 0 2px var(--adk-cyan) !important; animation: none !important; }
+.work-head .status-chip[data-adk-hold] { color: var(--adk-cyan); }
+.work-head .status-chip[data-adk-hold]::after { content: " · 等背景"; }

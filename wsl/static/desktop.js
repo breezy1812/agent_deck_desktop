@@ -416,8 +416,24 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     lsSet(REMOTES_OPEN_KEY, JSON.stringify(openState))
     renderRemotes()
   }
+  // agent-deck 1.16 reports "running" while background jobs outlive the answer (substate background-work). Usually the
+  // session waits for them, or for another agent, and goes on by itself: bgWait. If only services are left, which never
+  // end, it is your turn: waiting, and bgWork because agent-deck still draws it as running.
+  function jobsOf(s) { return (bgJobs && bgJobs[s.id]) || [] }
+  function answered(s) {
+    if (!s || s.status !== 'running' || s.substate !== 'background-work') return s
+    var jobs = jobsOf(s)
+    if (jobs.length && jobs.every(function (x) { return x.service })) { s.status = 'waiting'; s.bgWork = true }
+    else s.bgWait = true
+    return s
+  }
+  function bgTitle(s) {
+    var jobs = jobsOf(s).filter(function (x) { return !x.service })
+    return '已經答完，正在等背景工作或其他 agent，完成後會自己繼續' +
+      jobs.map(function (x) { return '\n• ' + Math.max(1, Math.round(x.age / 60)) + ' 分鐘：' + x.cmd.slice(0, 120) }).join('')
+  }
   function liveSessions(r) {
-    return (r && Array.isArray(r.sessions) ? r.sessions : []).filter(function (s) { return s && !s.archived })
+    return (r && Array.isArray(r.sessions) ? r.sessions : []).filter(function (s) { return s && !s.archived }).map(answered)
   }
   function findRemote(name, id) {
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
@@ -518,7 +534,7 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
   window.addEventListener('focus', loadLastAct)
   // Background jobs: agent-deck calls a session idle / waiting when the agent only started a background process
   // (dev server, training run, watcher). The proxy looks at the process tree under the session's tmux pane
-  // (/__adk/bgjobs); such a session is shown in the 待處理 tab's top row like a running one, labelled 等待中.
+  // (/__adk/bgjobs); such a session is shown in the 待處理 tab's top row like a running one, labelled 等背景.
   var bgJobs = {}
   function loadBgJobs() {
     if (document.visibilityState !== 'visible') return
@@ -578,16 +594,33 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     if (node.textContent !== out) node.textContent = out
   }
   function applyLocalSeen() {
-    var on = seenOn(), byId = {}, n = 0, nr = 0, lw = 0
+    var on = seenOn(), byId = {}, n = 0, nr = 0, lw = 0, bw = 0
     localSessions.forEach(function (s) {
       byId[s.id] = s
-      if (s.status === 'waiting') { lw++; if (on && lseen[s.id]) n++ }
+      if (s.bgWork) bw++      // agent-deck counts and draws these as running
+      if (s.status === 'waiting') { if (!s.bgWork) lw++; if (on && lseen[s.id]) n++ }
     })
     if (on) {
       var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
       rs.forEach(function (r) {
         liveSessions(r).forEach(function (s) { if (s.status === 'waiting' && seen[r.name + '/' + s.id]) nr++ })
       })
+    }
+    var drawn = function (node, s) {
+      return ['waiting', 'idle'].concat(s.bgWork ? 'running' : []).filter(function (c) { return node.classList.contains(c) })[0] || ''
+    }
+    // For agent-deck nothing changes between background-work and really running, so it never redraws our colour
+    var restore = function (node, s) {
+      if (!node.hasAttribute('data-adk-bg') || s.bgWork) return false
+      node.removeAttribute('data-adk-bg')
+      var from = s.status === 'running' && ['waiting', 'idle'].filter(function (c) { return node.classList.contains(c) })[0]
+      if (from) setCls(node, from, 'running')
+      return !!from
+    }
+    // still running for agent-deck, drawn as a ring here
+    var hold = function (node, s) {
+      if (node.hasAttribute('data-adk-hold') !== !!s.bgWait) node.toggleAttribute('data-adk-hold', !!s.bgWait)
+      if (s.bgWait) { var t = bgTitle(s); if (node.title !== t) node.title = t } else if (/^已經答完/.test(node.title)) node.removeAttribute('title')
     }
     var setCls = function (node, from, want) {
       if (!node || from === want) return
@@ -596,14 +629,20 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     var dots = document.querySelectorAll('.sidebar .sess:not(.adk-rsess)[data-row-key^="s:"] .titleline > .dot')
     Array.prototype.forEach.call(dots, function (d) {
       var row = d.closest('.sess'), s = row && byId[row.getAttribute('data-row-key').slice(2)]
+      if (s) { restore(d, s); hold(d, s) }
       if (!s || s.status !== 'waiting') return
-      var cur = d.classList.contains('waiting') ? 'waiting' : d.classList.contains('idle') ? 'idle' : ''
+      var cur = drawn(d, s)
+      if (s.bgWork) d.setAttribute('data-adk-bg', '')
       if (cur) setCls(d, cur, effLocal(s))
     })
     var chip = document.querySelector('.work-head .status-chip')
     var cs = !remoteView && byId[curSessionId()]
+    if (chip && cs) hold(chip, cs)
+    else if (chip) chip.removeAttribute('data-adk-hold')
+    if (chip && cs && restore(chip, cs) && chip.lastChild && chip.lastChild.nodeType === 3) chip.lastChild.nodeValue = 'running'
     if (chip && cs && cs.status === 'waiting') {
-      var cc = chip.classList.contains('waiting') ? 'waiting' : chip.classList.contains('idle') ? 'idle' : ''
+      var cc = drawn(chip, cs)
+      if (cs.bgWork) chip.setAttribute('data-adk-bg', '')
       var want = effLocal(cs)
       if (cc && cc !== want) {
         setCls(chip, cc, want)
@@ -614,7 +653,8 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     // the remote ones that were seen come off as well
     var wNode = document.querySelector('.fleet-stats [data-testid="fleet-stat-waiting"] .num')
     var drop = n + (fleetRaw(wNode) > lw ? nr : 0)
-    fleetNum(wNode, -drop)
+    fleetNum(wNode, bw - drop)
+    fleetNum(document.querySelector('.fleet-stats [data-testid="fleet-stat-running"] .num'), -bw)
     fleetNum(document.querySelector('.fleet-stats [data-testid="fleet-stat-idle"] .num'), drop)
     renderPend()
   }
@@ -1587,7 +1627,7 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (d) {
         if (!d || !Array.isArray(d.items)) return
-        localSessions = d.items.filter(function (it) { return it && it.type === 'session' && it.session }).map(function (it) { return it.session })
+        localSessions = d.items.filter(function (it) { return it && it.type === 'session' && it.session }).map(function (it) { return answered(it.session) })
         if (sw.open) refreshSwitcherStatus()
         updateLocalSeen(); applyLocalSeen()
       })
@@ -1599,13 +1639,14 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     localSessions.forEach(function (s) {
       list.push({ key: 'l:' + s.id, kind: 'local', id: s.id, title: s.title || s.id, status: effLocal(s), rawStatus: s.status || 'idle',
         tool: s.tool || '', group: s.groupPath || '', where: '本機',
-        bg: s.status !== 'running' && !!(bgJobs[s.id] && bgJobs[s.id].length) })
+        bg: !!s.bgWait || (s.status !== 'running' && jobsOf(s).some(function (x) { return !x.service })), bgTitle: bgTitle(s),
+        bgAge: Math.round(jobsOf(s).reduce(function (m, x) { return x.service ? m : Math.max(m, x.age) }, 0) / 60) })
     })
     var rs = remotes.data && Array.isArray(remotes.data.remotes) ? remotes.data.remotes : []
     rs.forEach(function (r) {
       liveSessions(r).forEach(function (s) {
         list.push({ key: 'r:' + r.name + '/' + s.id, kind: 'remote', name: r.name, id: s.id, title: s.title || s.id,
-          status: effStatus(r.name, s), rawStatus: s.status || 'idle', tool: s.tool || '', group: s.group || '', where: r.name })
+          status: effStatus(r.name, s), rawStatus: s.status || 'idle', tool: s.tool || '', group: s.group || '', where: r.name, bg: !!s.bgWait, bgTitle: bgTitle({}) })
       })
     })
     return list
@@ -1782,6 +1823,11 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
         else if (!item.kept && (item.ran || (act && item.act && act !== item.act))) {
           item.kept = true; item.act = act; resurfaced = true; changed = true
         } else if (!item.act && act) { item.act = act; changed = true }
+      }
+      // agent-deck may keep an old "read" mark, mostly for codex: the answer then ends in idle without ever being waiting
+      if (item && !item.kept && item.ran) {
+        if (e.rawStatus === 'idle') { item.kept = true; item.act = act; changed = true }
+        else if (e.rawStatus === 'stopped') { item.ran = false; changed = true }
       }
       if (!item || !item.kept) return
       e.at = entryAt(e)
@@ -2138,7 +2184,7 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     pend.n = w.length
     w.sort(function (a, b) { return a.pileAt - b.pileAt })
     run.sort(function (a, b) { return a.title.localeCompare(b.title) })
-    var sig = w.map(function (e) { return e.key + '|' + e.title + '|' + e.rawStatus + '|' + e.at }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title + '|' + (e.bg ? 'bg' : '') }).join(',')
+    var sig = w.map(function (e) { return e.key + '|' + e.title + '|' + e.rawStatus + '|' + e.at }).join(',') + '#' + run.map(function (e) { return e.key + '|' + e.title + '|' + (e.bg ? 'bg' + (e.bgAge || '') + e.bgTitle : '') }).join(',')
     if (sig === pend.sig) return
     pend.sig = sig
     var pile = pend.panel.querySelector('.adk-pp'), air = pend.panel.querySelector('.adk-air')
@@ -2174,7 +2220,7 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
         n.querySelector('.adk-nm').textContent = e.title
         var meta = n.querySelector('.adk-meta')
         if (meta && !n.classList.contains('adk-pg')) meta.textContent = [e.tool, e.where === '本機' ? '' : e.where].filter(Boolean).join(' · ')
-        else if (meta) { var lbl = e.bg ? '等待中' : '思考中'; if (meta.textContent !== lbl) meta.textContent = lbl }
+        else if (meta) { var lbl = e.bg ? '等背景' + (e.bgAge ? ' ' + e.bgAge + ' 分' : '') : '思考中'; if (meta.textContent !== lbl) meta.textContent = lbl; n.title = e.bg ? e.bgTitle : '' }
         var kids = Array.prototype.filter.call(box.children, function (c) { return !c.classList.contains('adk-leaving') })
         if (kids[i] !== n) box.insertBefore(n, kids[i] || null)
         if (isNew && isPile && !first) pendDrop(n, pile)

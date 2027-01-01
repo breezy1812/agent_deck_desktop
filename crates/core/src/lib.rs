@@ -66,11 +66,18 @@ fn collect_sessions(value: &Value, rows: &mut Vec<Session>) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id);
             let text = |key: &str| value[key].as_str().unwrap_or_default().to_owned();
+            let mut status = text("status").to_lowercase();
+            // agent-deck 1.16 calls a session running while background jobs outlive the answer. It
+            // goes on by itself when they end, unless only services are left: see bg_mark in
+            // adk_proxy.py, which tells the two apart.
+            if status == "running" && value["substate"] == "background-service" {
+                status = "waiting".into();
+            }
             if !title.is_empty() {
                 rows.push(Session {
                     id: id.to_owned(),
                     title: title.to_owned(),
-                    status: value["status"].as_str().unwrap_or_default().to_lowercase(),
+                    status,
                     tool: text("tool"),
                     group: text("group"),
                     path: text("path"),
@@ -223,10 +230,14 @@ impl Tracker {
             }
             .to_lowercase();
             current.insert(key.clone(), row.status.clone());
-            if row.status != "waiting" {
+            let prev = self.previous.as_ref().and_then(|map| map.get(&key));
+            // A session marked as read long ago may keep that mark, and then finishes as idle
+            // without ever being waiting. That is an answer too.
+            let read = row.status == "idle" && prev.is_some_and(|prev| prev == "running");
+            if row.status != "waiting" && !read {
                 continue;
             }
-            if let Some(prev) = self.previous.as_ref().and_then(|map| map.get(&key)) {
+            if let Some(prev) = prev {
                 if prev != "waiting"
                     && !self.ignore_from.contains(prev)
                     && !self.last_notified.contains_key(&key)
@@ -235,7 +246,9 @@ impl Tracker {
                     fresh.push(row.clone());
                 }
             }
-            self.waiting.push(row);
+            if !read {
+                self.waiting.push(row);
+            }
         }
         let initial = self.previous.replace(current).is_none();
         let (kind, sessions) = if initial {
@@ -280,6 +293,44 @@ mod tests {
         let notification = notification.expect("expected a notification");
         assert_eq!(notification.kind, kind);
         notification.sessions.into_iter().map(|s| s.title).collect()
+    }
+
+    #[test]
+    fn only_background_jobs_that_end_keep_a_session_busy() {
+        let mut h = Harness::new(Tracker::default());
+        let row = |status: &str, substate: &str| {
+            format!(r#"[{{"id":"a","title":"A","status":"{status}","substate":"{substate}"}}]"#)
+        };
+        assert!(h.update(0, &row("running", "")).is_none());
+        // It waits for another agent, and goes on by itself.
+        assert!(h
+            .update(5_000, &row("running", "background-work"))
+            .is_none());
+        assert!(h.tracker.waiting().is_empty());
+        let done = h.update(10_000, &row("running", "background-service"));
+        assert_eq!(titles(done, BecameWaiting), ["A"]);
+        assert_eq!(h.tracker.waiting().len(), 1);
+        // The service ends: still the same answer.
+        let ended = row("waiting", "idle-at-empty-prompt");
+        assert!(h.update(20_000, &ended).is_none());
+        assert!(h.update(30_000, &row("running", "")).is_none());
+        assert!(h.tracker.waiting().is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_is_already_marked_as_read_is_reported_once() {
+        let mut h = Harness::new(Tracker::default());
+        let row = |status: &str| format!(r#"[{{"id":"a","title":"A","status":"{status}"}}]"#);
+        assert!(h.update(0, &row("idle")).is_none());
+        assert!(h.update(10_000, &row("running")).is_none());
+        assert_eq!(titles(h.update(20_000, &row("idle")), BecameWaiting), ["A"]);
+        assert!(h.tracker.waiting().is_empty());
+        assert!(h.update(30_000, &row("idle")).is_none());
+        // Reading a reported answer, or starting a session, is not another one.
+        for status in ["waiting", "idle", "starting", "idle", "stopped", "idle"] {
+            let reported = h.update(40_000, &row(status)).is_some();
+            assert_eq!(reported, status == "waiting", "{status}");
+        }
     }
 
     #[test]

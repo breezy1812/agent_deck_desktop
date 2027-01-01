@@ -52,6 +52,7 @@ import shlex
 import signal
 import stat as st_mod
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -1452,8 +1453,62 @@ BG_TOOLS = ("claude", "codex")
 BG_CACHE = {"t": 0.0, "data": {}, "lock": None}
 
 
+def listening_inodes():
+    found = set()
+    for name in ("tcp", "tcp6"):
+        try:
+            with open("/proc/net/" + name) as f:
+                found.update(p[9] for p in (line.split() for line in f) if len(p) > 9 and p[3] == "0A")
+        except OSError:
+            pass
+    return found
+
+
+def is_service(pid, kids, inodes):
+    """Whether this job listens on a TCP port, such as a dev server. It does not end by itself, so nobody waits for it."""
+    todo = [pid]
+    while todo:
+        p = todo.pop()
+        todo += kids.get(p, [])
+        try:
+            fds = os.listdir("/proc/%d/fd" % p)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink("/proc/%d/fd/%s" % (p, fd))
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target[8:-1] in inodes:
+                return True
+    return False
+
+
+def bg_mark(text):
+    """Filter for desktop.sh: `agent-deck list --json`, where sessions whose only background work is a service get the
+    substate background-service. agent-deck calls both kinds running, but these will never go on by themselves."""
+    data = json.loads(text)
+    rows = data.get("sessions") if isinstance(data, dict) else data
+    rows = [s for s in rows or [] if isinstance(s, dict) and s.get("status") == "running"
+            and s.get("substate") == "background-work" and s.get("tmux_session")]
+    if rows:
+        out = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
+        panes = {}
+        for line in out.decode("utf-8", "replace").splitlines():
+            name, _, pid = line.partition("\t")
+            if pid.isdigit():
+                panes.setdefault(name, int(pid))
+        jobs = bg_scan({s["tmux_session"]: panes[s["tmux_session"]] for s in rows if s["tmux_session"] in panes})
+        for s in rows:
+            mine = jobs.get(s["tmux_session"])
+            if mine and all(j["service"] for j in mine):
+                s["substate"] = "background-service"
+    return json.dumps(data, ensure_ascii=False)
+
+
 def bg_scan(panes):
-    """panes: {session_id: pane_pid} -> {session_id: [{pid, age, cmd}]} from /proc (blocking; run in an executor)."""
+    """panes: {session_id: pane_pid} -> {session_id: [{pid, age, cmd, service}]} from /proc (blocking; run in an executor)."""
     procs = {}
     try:
         hz = os.sysconf("SC_CLK_TCK") or 100
@@ -1479,6 +1534,7 @@ def bg_scan(panes):
     kids = {}
     for pid, (ppid, _, _) in procs.items():
         kids.setdefault(ppid, []).append(pid)
+    inodes = listening_inodes()
     out = {}
     for sid, root in panes.items():
         jobs = []
@@ -1489,7 +1545,8 @@ def bg_scan(panes):
             # claude runs a background command as `bash -c '... eval <command>'`: show the command part
             m = re.search(r"eval\s+(.*)$", cmd)
             shown = (m.group(1) if m else cmd).replace("'\"'\"'", "'").strip().strip("'\"")
-            jobs.append({"pid": pid, "age": procs[pid][2], "cmd": shown[:200]})
+            jobs.append({"pid": pid, "age": procs[pid][2], "cmd": shown[:200],
+                         "service": is_service(pid, kids, inodes)})
         if jobs:
             out[sid] = jobs
     return out
@@ -2291,6 +2348,9 @@ async def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--mark-background"]:
+        sys.stdout.buffer.write(bg_mark(sys.stdin.buffer.read().decode("utf-8", "replace")).encode())
+        sys.exit()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
