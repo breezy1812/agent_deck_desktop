@@ -29,6 +29,7 @@ target\debug\adk-preview.exe --smoke || exit /b 1
 exit /b 0
 
 :test_wsl
+wsl.exe -e python3 -I -B preview/test_proxy.py || exit /b 1
 cargo test --locked -p adk-watcher -- --ignored || exit /b 1
 target\debug\adk-preview.exe --smoke --wsl || exit /b 1
 exit /b 0

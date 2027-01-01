@@ -4,10 +4,11 @@ use crate::fixture::Fixture;
 use adk_core::parse_line;
 use adk_watcher::{Config, Timing, Update, Watcher, Web};
 use std::{
-    io,
-    net::TcpListener,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -194,6 +195,38 @@ pub fn asset(relative: &str) -> io::Result<std::path::PathBuf> {
     ))
 }
 
+/// WSL announces its web UI as soon as it listens there, but Windows forwards the port a little
+/// later. A page opened in between shows a connection error, and the browser retries ever more
+/// slowly. False if nothing answered in time.
+pub fn wait_until_reachable(port: u16, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if answers(port).unwrap_or(false) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Any HTTP answer will do. An accepted connection alone may be the forwarder's.
+fn answers(port: u16) -> io::Result<bool> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(300))?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    // In one piece: a server may answer and hang up after the first packet.
+    let request = format!(
+        "GET /__adk/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut start = [0; 5];
+    stream.read_exact(&mut start)?;
+    Ok(&start == b"HTTP/")
+}
+
 fn wsl_path(path: &Path) -> Option<String> {
     let text = path.to_str()?.replace('\\', "/");
     let (drive, rest) = text.split_once(":/")?;
@@ -207,6 +240,34 @@ mod tests {
 
     fn parse(args: &str) -> Result<Options, String> {
         Options::parse(args.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn waits_for_an_http_answer_not_just_a_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Like a forwarder without its target: accept, then hang up.
+            for _ in 0..2 {
+                drop(listener.accept().unwrap());
+            }
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 512]);
+            socket.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
+        });
+        assert!(wait_until_reachable(port, Duration::from_secs(10)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stops_waiting_for_a_port_that_never_answers() {
+        let port = {
+            let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.local_addr().unwrap().port()
+        };
+        let start = Instant::now();
+        assert!(!wait_until_reachable(port, Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -5,6 +5,12 @@
 (function () {
   'use strict'
   if (window.__adkAppearance) return
+  // adk_proxy.py loads web fonts as print styles, which do not keep the page blank. Use them once they arrive.
+  document.querySelectorAll('link[data-adk-font]').forEach(function (link) {
+    function use() { link.media = 'all' }
+    if (link.sheet) use()
+    else link.addEventListener('load', use)
+  })
   var KEY = 'adk.appearance'
   var root = document.documentElement
 

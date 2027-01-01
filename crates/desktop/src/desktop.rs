@@ -77,6 +77,22 @@ const SMOKE_LINKS: &str = "
     document.body.append(a); a.click(); a.remove()
     location.href = 'https://example.com/scripted'";
 
+/// Empties the page, and expects the loading message, the offer to reload, and the page again.
+const SMOKE_LOADING: &str = "(async () => {
+    const until = async test => { while (!test()) await new Promise(r => setTimeout(r, 50)) }
+    const cover = () => document.querySelector('[data-preview-loading]')
+    const button = () => cover()?.querySelector('button')
+    await until(() => !cover())
+    const page = [...document.body.childNodes]
+    document.body.replaceChildren();
+    LOADING
+    await until(() => button()?.hidden === true && cover().textContent.includes('載入中'))
+    await until(() => button().hidden === false)
+    document.body.append(...page)
+    await until(() => !cover())
+    localStorage.setItem('adk.splitRatio', 'loading')
+})()";
+
 struct Switch {
     ticket: u64,
     window: WebviewWindow,
@@ -436,6 +452,8 @@ impl Desktop {
         if smoke.links == expected && smoke.popups == 1 {
             // Wait a little: opening a link twice is a failure too.
             let sender = self.sender.clone();
+            let window = self.app.get_webview_window(WINDOW);
+            let loading = crate::settings::loading_script(&self.ports, 2500, true);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(2));
                 if !crate::settings::smoke_saved() {
@@ -445,6 +463,19 @@ impl Desktop {
                 }
                 println!("WebView2 preferences restored and saved");
                 println!("External links leave the preview, own pages open in a window");
+                if let Some(window) = window {
+                    let _ = window.eval(SMOKE_LOADING.replace("LOADING", &loading));
+                }
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !crate::settings::saved("adk.splitRatio", "loading") {
+                    if Instant::now() > deadline {
+                        eprintln!("The loading message did not follow the page");
+                        let _ = sender.send(Message::Quit(1));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                println!("Loading message appears, offers to reload and disappears");
                 let _ = sender.send(Message::Quit(0));
             });
         } else if smoke.links.len() > expected.len() || smoke.popups > 1 {

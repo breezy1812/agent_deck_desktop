@@ -94,7 +94,10 @@ def check(work):
             else:
                 raise TimeoutError("web process startup")
         with browser.open(base + "/?token=" + token, timeout=5) as page:
-            assert b"/__adk/desktop.js" in page.read()
+            html = page.read()
+            assert b"/__adk/desktop.js" in html
+            # Fails when agent-deck changes the tag, so that the proxy no longer recognizes it.
+            assert html.count(b"fonts.googleapis.com/css") == html.count(b"data-adk-font")
         with browser.open(base + "/api/sessions", timeout=5) as page:
             assert sid.encode() in page.read()
         with browser.open(base + "/s/" + sid, timeout=5) as page:

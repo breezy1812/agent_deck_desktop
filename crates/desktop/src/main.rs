@@ -8,6 +8,8 @@ mod settings;
 mod source;
 mod toast;
 
+use adk_core::Event;
+use adk_watcher::Update;
 use desktop::{menu_message, Desktop, Message, Smoke};
 use model::{Action, Model};
 use source::{Options, Source};
@@ -36,6 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let forward = sender.clone();
             std::thread::spawn(move || {
                 for update in updates {
+                    // Blocks later updates too, which keeps them in order.
+                    if let Update::Event(Event::WebReady { port, .. }) = &update {
+                        if !source::wait_until_reachable(*port, Duration::from_secs(10)) {
+                            settings::log("web UI does not answer from Windows");
+                        }
+                    }
                     if forward.send(Message::Do(Action::Update(update))).is_err() {
                         break;
                     }

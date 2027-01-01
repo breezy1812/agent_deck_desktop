@@ -224,6 +224,19 @@ async def handle_pipe(req, client_r, client_w):
 
 
 # ---------------------------------------------------------------- HTML injection
+def defer_fonts(body):
+    """Without internet access, or behind a firewall, agent-deck's Google Fonts stylesheet keeps the whole
+    page blank until the connection times out. A print stylesheet does not block; appearance.js turns it on
+    once it is there. The page's CSP does not allow an inline onload."""
+    def change(m):
+        tag = m.group(0)
+        if (re.search(rb"""\srel=["']?stylesheet\b""", tag, re.I) and not re.search(rb"\smedia=", tag, re.I)
+                and re.search(rb"""\shref=["']?https://fonts\.googleapis\.com/""", tag, re.I)):
+            return tag[:5] + b' media="print" data-adk-font' + tag[5:]
+        return tag
+    return re.sub(rb"<link\b[^>]*>", change, body, flags=re.I)
+
+
 async def handle_page(req, client_w):
     req.version = "HTTP/1.0"          # no chunking, server closes when done
     req.rebuild_first()
@@ -250,6 +263,7 @@ async def handle_page(req, client_w):
     status = head.first.split(" ", 2)
     ctype = (head.get("content-type") or "").lower()
     if len(status) >= 2 and status[1] == "200" and "text/html" in ctype and not head.get("content-encoding"):
+        body = defer_fonts(body)
         i = body.lower().find(b"</head>")
         tags = inject_tags()
         body = body[:i] + tags + body[i:] if i >= 0 else tags + body

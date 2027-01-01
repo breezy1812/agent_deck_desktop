@@ -12,7 +12,9 @@ use std::{
     sync::{mpsc, OnceLock},
     time::{Duration, SystemTime},
 };
-use tauri::{AppHandle, Manager, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
+use tauri::{
+    window::Color, AppHandle, Manager, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+};
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     Microsoft::Web::WebView2::Win32::ICoreWebView2, WebMessageReceivedEventHandler,
@@ -272,6 +274,15 @@ fn restore_script(ports: &[u16], serial: u64, port: u16, prefs: &Value, install:
     )
 }
 
+/// Shown until the page has content. `limit` is when it offers to reload, in milliseconds.
+pub fn loading_script(ports: &[u16], limit: u32, dark: bool) -> String {
+    format!(
+        "{}({}, {limit}, {dark});",
+        include_str!("loading.js").trim(),
+        json!(ports)
+    )
+}
+
 /// Gives later pages the newest preferences. The window moves to another port, with separate
 /// storage, when the proxy fails or returns.
 #[derive(Default)]
@@ -353,12 +364,21 @@ pub fn prepare<'a>(
         .and_then(|v| preferences(&v))
         .unwrap_or_else(|| json!({}));
     let script = restore_script(ports, 1, 0, &saved, true);
+    // The web UI is dark unless this says otherwise. Without a colour the window starts white.
+    let dark = saved["theme"] != "light";
+    let background = if dark {
+        Color(26, 27, 38, 255)
+    } else {
+        Color(255, 255, 255, 255)
+    };
     builder
         .inner_size(
             s.config["WindowWidth"].as_f64().unwrap_or(1200.),
             s.config["WindowHeight"].as_f64().unwrap_or(800.),
         )
+        .background_color(background)
         .initialization_script(script)
+        .initialization_script(loading_script(ports, 10_000, dark))
 }
 
 pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
