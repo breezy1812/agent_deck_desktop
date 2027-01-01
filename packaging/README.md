@@ -1,22 +1,26 @@
-# Agent Deck Preview for Windows x64
+# Agent Deck (Rust) for Windows x64
 
-Extract the entire archive before launching. Requires Windows 10/11, WebView2 Runtime and Python 3.7+ on PATH for the default fixture. The WSL demo needs a default Linux distro with python3, bash, tmux and the Windows drive mounted under /mnt. No administrator rights are needed.
+Extract the entire archive first. Requires Windows 10/11, the WebView2 Runtime, and a default WSL distro with agent-deck, python3, bash and tmux. No administrator rights are needed.
 
-- Portable preview: run adk-preview.exe in the extracted folder.
-- Local demo: run adk-preview.exe --wsl with an isolated demonstration command. See docs/rust-preview.md for the limitations. Do not use a real profile for isolated testing.
-- Install or update: run the following in Windows PowerShell from the extracted folder. The first command installs the static fixture, the second selects the WSL demo and enables login startup. Run only the variant you want. Repeat the desired options on updates.
+## Switch to it
 
-    .\Install.ps1
+1. Run **Install.cmd**. It installs to %LOCALAPPDATA%\Programs\AgentDeckPreview, adds **Agent Deck (Rust)** to the Start menu and opens it. If the PowerShell version started at login, this one does so instead.
+2. Quit the PowerShell version from its tray icon. While both run, every notification appears twice.
 
-    .\Install.ps1 -Startup -Demo
+The first start takes over the settings of the PowerShell version, including the profile. Afterwards edit them from the tray menu. To update, quit from the tray and run the Install.cmd of the newer archive.
 
-Open **Agent Deck Preview** in the Start menu. The installed application lives under %LOCALAPPDATA%\Programs\AgentDeckPreview. Close any running preview from the tray before changing versions. Each update keeps the previously active version. Start menu and optional login shortcuts switch together. The legacy Agent Deck shortcuts and installation are independent.
+## Go back
 
-- Switch to the other installed version, keeping current options: .\Install.ps1 -Rollback
-- Remove both installed versions and preview shortcuts: .\Install.ps1 -Uninstall
+Quit from the tray, then run **Uninstall.cmd**. The PowerShell version, which was never changed, starts at login again if it did before. Personal settings, WebView2 data, notification registration and WSL caches are kept.
 
-Keep this extracted installer for later rollback and removal. Removal preserves personal settings, WebView2 data, notification registration, and WSL caches. This development package is unsigned. Use only trusted builds. If Windows policy blocks unsigned scripts, follow your organization's software policy.
+## Options
 
-Optional Rust frontend: run adk-preview.exe --wsl --rust-proxy. The included Linux x64 binary handles static files and desktop commands. WSL Python 3 is still required.
+Run these in Windows PowerShell from the extracted folder.
 
-To import selected legacy settings, close the preview and run adk-preview.exe --migrate-settings. This replaces preview settings.json without copying tokens or selecting a real profile.
+- Return to the previously installed version: .\Install.ps1 -Rollback
+- Start at login: .\Install.ps1 -Startup, or use the tray menu
+- Install the isolated demonstration instead: .\Install.ps1 -Demo
+
+Without installing, run adk-preview.exe --live for daily use, --wsl for the demonstration, or no option for static sample data (needs Python 3.7+ on PATH). --rust-proxy selects the optional Linux x64 frontend. WSL Python 3 is still required. See docs/rust-preview.md for the limitations.
+
+This development package is unsigned. Use only trusted builds. If Windows policy blocks unsigned scripts, follow your organization's software policy.

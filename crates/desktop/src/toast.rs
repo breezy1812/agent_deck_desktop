@@ -16,7 +16,7 @@ use windows::{
 };
 
 const APP_ID: &str = "dev.agentdeck.desktop.preview";
-const APP_NAME: &str = "Agent Deck Preview";
+const APP_NAME: &str = "Agent Deck";
 
 pub struct Toaster {
     notifier: ToastNotifier,

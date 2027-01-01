@@ -18,6 +18,8 @@ pub struct Options {
     pub migrate: bool,
     pub rust_proxy: bool,
     pub wsl: bool,
+    /// Daily use: the real agent-deck, with the profile and commands from settings.json.
+    pub live: bool,
     /// Use the real agent-deck with this profile instead of the demo command.
     pub profile: Option<String>,
 }
@@ -33,6 +35,10 @@ impl Options {
                 "--rust-proxy" => options.rust_proxy = true,
                 "--smoke" => options.smoke = true,
                 "--wsl" => options.wsl = true,
+                "--live" => {
+                    options.live = true;
+                    options.wsl = true;
+                }
                 "--profile" => {
                     let name = args.next().unwrap_or_default().trim().to_owned();
                     if name.is_empty() || name.starts_with('-') {
@@ -45,6 +51,11 @@ impl Options {
         }
         if options.profile.is_some() && (!options.wsl || options.smoke) {
             return Err("--profile only works with --wsl, and not with --smoke".into());
+        }
+        if options.live && (options.smoke || options.profile.is_some()) {
+            return Err(
+                "--live takes its profile from settings.json, and has no smoke test".into(),
+            );
         }
         if options.smoke && (options.background || options.migrate) {
             return Err("smoke tests cannot run in the background or migrate settings".into());
@@ -97,10 +108,12 @@ impl Source {
     }
 
     fn watcher(options: &Options) -> io::Result<Self> {
-        let web = web()?;
-        let agent_deck = match options.profile {
-            Some(_) => "agent-deck".into(),
-            None => demo_command()?,
+        let web = web(options.live)?;
+        let real = options.live || options.profile.is_some();
+        let agent_deck = if real {
+            "agent-deck".into()
+        } else {
+            demo_command()?
         };
         let root = if options.smoke {
             ".cache/adk-watcher/smoke"
@@ -111,12 +124,16 @@ impl Source {
             distro: None,
             root: root.into(),
             agent_deck,
-            profile: options.profile.clone(),
-            poll_secs: if options.profile.is_some() { 3 } else { 1 },
+            profile: if options.live {
+                crate::settings::profile()
+            } else {
+                options.profile.clone()
+            },
+            poll_secs: if real { 3 } else { 1 },
             web: Some(web.clone()),
             version: include_str!("../../../VERSION").trim().into(),
         };
-        if options.profile.is_some() {
+        if real {
             crate::settings::configure(&mut config);
         }
         let binary = if options.rust_proxy {
@@ -150,12 +167,45 @@ impl Source {
     }
 }
 
-fn web() -> io::Result<Web> {
-    // Hold both while choosing, so they differ.
-    let listeners = [
-        TcpListener::bind(("127.0.0.1", 0))?,
-        TcpListener::bind(("127.0.0.1", 0))?,
-    ];
+/// Page storage belongs to a port, so read marks and the to-do list need the same one every time.
+const USUAL_PORTS: [u16; 2] = [8450, 8451];
+
+/// Holds both while choosing, so they differ. Port 0 picks any free one.
+fn claim([first, second]: [u16; 2]) -> io::Result<[TcpListener; 2]> {
+    Ok([
+        TcpListener::bind(("127.0.0.1", first))?,
+        TcpListener::bind(("127.0.0.1", second))?,
+    ])
+}
+
+/// The usual ports stay busy for a moment after a restart or a crash. Any others will do after
+/// `patience`.
+fn claim_usual(ports: [u16; 2], patience: Duration) -> io::Result<[TcpListener; 2]> {
+    let end = Instant::now() + patience;
+    loop {
+        match claim(ports) {
+            Ok(listeners) => return Ok(listeners),
+            Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => {
+                crate::settings::log("usual ports are busy, page state starts empty");
+                return claim([0, 0]);
+            }
+        }
+    }
+}
+
+/// The PowerShell version uses this port unless it was changed there.
+pub fn classic_is_running() -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], 8440));
+    TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+}
+
+fn web(live: bool) -> io::Result<Web> {
+    let listeners = if live {
+        claim_usual(USUAL_PORTS, Duration::from_secs(6))?
+    } else {
+        claim([0, 0])?
+    };
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(Web {
@@ -260,6 +310,28 @@ mod tests {
     }
 
     #[test]
+    fn usual_ports_are_reused_unless_they_stay_busy() {
+        let ports = claim([0, 0])
+            .unwrap()
+            .map(|l| l.local_addr().unwrap().port());
+        let claimed = |patience| {
+            claim_usual(ports, Duration::from_millis(patience))
+                .unwrap()
+                .map(|l| l.local_addr().unwrap().port())
+        };
+        assert_eq!(claimed(0), ports);
+        let busy = TcpListener::bind(("127.0.0.1", ports[1])).unwrap();
+        let others = claimed(0);
+        assert!(others != ports && others[0] != others[1]);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(busy);
+        });
+        assert_eq!(claimed(5000), ports);
+        release.join().unwrap();
+    }
+
+    #[test]
     fn stops_waiting_for_a_port_that_never_answers() {
         let port = {
             let unused = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -276,6 +348,8 @@ mod tests {
         let options = parse("--wsl --profile test").unwrap();
         assert_eq!(options.profile.as_deref(), Some("test"));
         assert_eq!(parse("--wsl --smoke").unwrap().profile, None);
+        let options = parse("--background --live").unwrap();
+        assert!(options.live && options.wsl && options.background);
         for bad in [
             "--profile test",
             "--wsl --profile",
@@ -285,6 +359,8 @@ mod tests {
             "--smoke --background",
             "--smoke --migrate-settings",
             "--rust-proxy",
+            "--live --smoke",
+            "--live --profile test",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -302,7 +378,7 @@ mod tests {
 
     #[test]
     fn web_settings_are_fresh_each_time() {
-        let (a, b) = (web().unwrap(), web().unwrap());
+        let (a, b) = (web(false).unwrap(), web(false).unwrap());
         assert_ne!(a.port, a.agent_deck_port);
         assert_eq!(a.token.len(), 64);
         assert_ne!(a.token, b.token);

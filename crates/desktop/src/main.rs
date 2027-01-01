@@ -3,6 +3,8 @@
 mod browser;
 mod desktop;
 mod fixture;
+mod icon;
+mod login;
 mod model;
 mod settings;
 mod source;
@@ -32,7 +34,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let quit = sender.clone();
     let app = builder
         .setup(move |app| {
-            settings::init(smoke, options.migrate)?;
+            settings::init(smoke, options.migrate, options.live)?;
+            let mut warnings: Vec<String> =
+                settings::problem().into_iter().map(Into::into).collect();
+            if options.live && source::classic_is_running() {
+                warnings.push(
+                    "舊版 Agent Deck Desktop 似乎還在執行，通知會出現兩次。請從它的系統匣圖示選「結束」。"
+                        .into(),
+                );
+            }
             let mut source = Source::start(&options)?;
             let updates = std::mem::replace(&mut source.updates, mpsc::channel().1);
             let forward = sender.clone();
@@ -98,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     wsl: options.wsl,
                     ..Smoke::default()
                 }),
+                warnings,
             };
             std::thread::spawn(move || {
                 let _running = running;
@@ -113,6 +124,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = stopped.recv_timeout(Duration::from_secs(3));
             if smoke {
                 settings::finish_smoke();
+            }
+            // The single instance lock is already released here.
+            if let Some(args) = desktop::RESTART.get() {
+                let started = std::env::current_exe()
+                    .and_then(|exe| std::process::Command::new(exe).args(args).spawn());
+                if started.is_err() {
+                    settings::log("restart failed");
+                }
             }
         }
     });

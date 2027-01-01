@@ -70,7 +70,7 @@ impl Browser {
         let browser = self.clone();
         let builder =
             WebviewWindowBuilder::new(&self.app, label, WebviewUrl::External(url.clone()))
-                .title("Agent Deck Preview")
+                .title("Agent Deck")
                 .inner_size(1200.0, 800.0)
                 .visible(!self.smoke)
                 .on_navigation(move |target| match classify(target, &browser.ports) {
@@ -135,7 +135,7 @@ impl Browser {
         let browser = self.clone();
         let own_label = label.clone();
         let builder = WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(blank))
-            .title("Agent Deck Preview")
+            .title("Agent Deck")
             .inner_size(1100.0, 800.0)
             .window_features(features)
             .visible(false)

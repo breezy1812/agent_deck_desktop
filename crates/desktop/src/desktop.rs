@@ -3,6 +3,7 @@
 
 use crate::{
     browser::Browser,
+    icon, login,
     model::{Action, Effect, Model, Notice, Target, Tray},
     source::Source,
     toast::Toaster,
@@ -10,11 +11,15 @@ use crate::{
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    image::Image,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIcon,
     AppHandle, Manager, Url, WebviewWindow, Wry,
 };
@@ -22,8 +27,16 @@ use tauri::{
 pub const WINDOW: &str = "preview";
 const SESSION_ITEM: &str = "session:";
 
+/// Arguments for the next process, set when this one should be replaced.
+pub static RESTART: OnceLock<Vec<String>> = OnceLock::new();
+
 pub enum Message {
     Do(Action),
+    Reload,
+    Restart,
+    ToggleLogin,
+    /// Open a file of %LOCALAPPDATA%\AgentDeckPreview.
+    Edit(&'static str),
     /// The mock page finished loading. Only the smoke test cares.
     PageReady,
     SwitchFinished(Box<SwitchResult>),
@@ -40,6 +53,11 @@ pub fn menu_message(id: &str) -> Option<Message> {
         "open" => Message::Do(Action::Open(None)),
         "pause" => Message::Do(Action::TogglePause),
         "test" => Message::Do(Action::TestNotice),
+        "reload" => Message::Reload,
+        "restart" => Message::Restart,
+        "login" => Message::ToggleLogin,
+        "settings" => Message::Edit("settings.json"),
+        "log" => Message::Edit("preview.log"),
         "quit" => Message::Quit(0),
         _ => Message::Do(Action::Open(Some(id.strip_prefix(SESSION_ITEM)?.into()))),
     })
@@ -53,6 +71,8 @@ pub struct Desktop {
     /// Absent in the smoke test, which must not disturb the user.
     pub tray: Option<TrayIcon>,
     pub smoke: Option<Smoke>,
+    /// Shown once the notifications are ready.
+    pub warnings: Vec<String>,
 }
 
 /// Progress of the hidden test run.
@@ -189,10 +209,10 @@ impl Desktop {
                 Err(error) => eprintln!("Notifications are unavailable: {error}"),
             }
         }
-        if let Some(problem) = crate::settings::problem() {
+        for body in std::mem::take(&mut self.warnings) {
             let notice = Notice {
-                title: "Agent Deck Preview 設定有問題".into(),
-                body: problem.into(),
+                title: "Agent Deck 需要你看一下".into(),
+                body,
                 session: None,
             };
             self.notify(&mut toaster, notice);
@@ -246,6 +266,45 @@ impl Desktop {
                 Message::Quit(status) => {
                     code = status;
                     break;
+                }
+                Message::Restart => {
+                    let window = self.app.get_webview_window(WINDOW);
+                    let shown = window.is_some_and(|w| w.is_visible().unwrap_or(false));
+                    let _ = RESTART.set(next_arguments(std::env::args().skip(1), shown));
+                    break;
+                }
+                Message::Reload => {
+                    if let Some(window) = self.app.get_webview_window(WINDOW) {
+                        let _ = window.reload();
+                    }
+                    continue;
+                }
+                Message::ToggleLogin => {
+                    let on = login::enabled() == Some(false);
+                    if login::set(on).is_err() {
+                        crate::settings::log("login shortcut failed");
+                        let notice = Notice {
+                            title: "無法變更自動啟動".into(),
+                            body: "沒有成功寫入「啟動」資料夾。".into(),
+                            session: None,
+                        };
+                        self.notify(&mut toaster, notice);
+                    }
+                    drawn = None;
+                    self.draw(&model, &mut drawn);
+                    continue;
+                }
+                Message::Edit(name) => {
+                    let opened = crate::settings::user_file(name).is_some_and(|path| {
+                        std::process::Command::new("notepad.exe")
+                            .arg(path)
+                            .spawn()
+                            .is_ok()
+                    });
+                    if !opened {
+                        crate::settings::log("could not open a file");
+                    }
+                    continue;
                 }
             };
             if matches!(&action, Action::Update(adk_watcher::Update::Down(_))) {
@@ -371,6 +430,10 @@ impl Desktop {
         }
         let result = menu(&self.app, &tray).and_then(|menu| {
             icon.set_menu(Some(menu))?;
+            if drawn.as_ref().map(|old| old.badge) != Some(tray.badge) {
+                let size = icon::SIZE as u32;
+                icon.set_icon(Some(Image::new_owned(icon::draw(tray.badge), size, size)))?;
+            }
             icon.set_tooltip(Some(&tray.tooltip))
         });
         match result {
@@ -492,7 +555,10 @@ fn menu(app: &AppHandle, tray: &Tray) -> tauri::Result<Menu<Wry>> {
     };
     let menu = Menu::new(app)?;
     menu.append(&item("status", &tray.status, false)?)?;
-    menu.append(&item("open", "開啟預覽", true)?)?;
+    if let Some(web) = &tray.web {
+        menu.append(&item("web", web, false)?)?;
+    }
+    menu.append(&item("open", "開啟 Agent Deck", true)?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     for (index, (session, label)) in tray.waiting.iter().enumerate() {
         let id = match session {
@@ -516,9 +582,38 @@ fn menu(app: &AppHandle, tray: &Tray) -> tauri::Result<Menu<Wry>> {
         tray.paused,
         None::<&str>,
     )?)?;
-    menu.append(&item("test", "測試通知", true)?)?;
-    menu.append(&item("quit", "結束預覽", true)?)?;
+    let more = Submenu::new(app, "設定與排解", true)?;
+    if let Some(on) = login::enabled() {
+        let text = "登入時自動啟動";
+        more.append(&CheckMenuItem::with_id(
+            app,
+            "login",
+            text,
+            true,
+            on,
+            None::<&str>,
+        )?)?;
+    }
+    more.append(&item("settings", "編輯設定（重新啟動後生效）", true)?)?;
+    more.append(&item("log", "開啟記錄檔", true)?)?;
+    more.append(&item("test", "測試通知", true)?)?;
+    more.append(&PredefinedMenuItem::separator(app)?)?;
+    more.append(&item("reload", "重新整理視窗", true)?)?;
+    more.append(&item("restart", "重新啟動並重新連線", true)?)?;
+    menu.append(&more)?;
+    menu.append(&item("quit", "結束 Agent Deck", true)?)?;
     Ok(menu)
+}
+
+/// A restart keeps the mode, but does not import the old settings again over edited ones.
+fn next_arguments(current: impl Iterator<Item = String>, shown: bool) -> Vec<String> {
+    let mut next: Vec<_> = current
+        .filter(|arg| !matches!(arg.as_str(), "--background" | "--migrate-settings"))
+        .collect();
+    if !shown {
+        next.push("--background".into());
+    }
+    next
 }
 
 /// Ask pages open in the proxy to show a session. Returns how many are listening.
@@ -578,6 +673,16 @@ mod tests {
         assert_eq!(resume.as_str(), "http://127.0.0.1:50001/s/a%2Fb?token=new");
         assert!(!at_session(&old, &resume));
         assert!(at_session(&resume, &resume));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_mode_and_whether_the_window_was_open() {
+        let next =
+            |args: &str, shown| next_arguments(args.split(' ').map(str::to_owned), shown).join(" ");
+        assert_eq!(next("--background --live", true), "--live");
+        assert_eq!(next("--live", false), "--live --background");
+        let args = "--wsl --profile test --migrate-settings";
+        assert_eq!(next(args, true), "--wsl --profile test");
     }
 
     #[test]

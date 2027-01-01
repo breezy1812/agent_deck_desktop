@@ -1,5 +1,6 @@
 //! What the desktop should do, without doing it: no windows, tray, network or threads.
 
+use crate::icon::Badge;
 use adk_core::{Event, Notification, NotificationKind, Session, Tracker};
 use adk_watcher::Update;
 use std::time::Instant;
@@ -53,8 +54,11 @@ pub enum Effect {
 /// Tray contents. Compared with the previous one, so an open menu is not replaced for nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tray {
+    pub badge: Badge,
     pub tooltip: String,
     pub status: String,
+    /// Why the window cannot be opened, if sessions are still being watched.
+    pub web: Option<String>,
     /// Session id (None cannot be opened) and label.
     pub waiting: Vec<(Option<String>, String)>,
     pub more: usize,
@@ -187,7 +191,7 @@ impl Model {
             let reason = self.web_error.as_deref().or(self.tracker.last_error());
             return vec![match reason {
                 Some(error) => notice("Agent Deck 視窗還無法開啟", error),
-                None => notice("Agent Deck Preview", "Web 介面啟動中，好了會自動開啟視窗…"),
+                None => notice("Agent Deck", "Web 介面啟動中，好了會自動開啟視窗…"),
             }];
         };
         // Only the proxy can ask a page to switch. Otherwise the page is simply loaded.
@@ -235,10 +239,28 @@ impl Model {
         } else {
             format!("{total} 個 session，沒有等待中的")
         };
+        let badge = if !self.tracker.connected() {
+            match self.tracker.last_error() {
+                Some(_) => Badge::Error,
+                None => Badge::Connecting,
+            }
+        } else if self.tracker.paused {
+            Badge::Paused(count)
+        } else if count > 0 {
+            Badge::Waiting(count)
+        } else {
+            Badge::Quiet
+        };
         Tray {
+            badge,
             // Windows cuts tooltips at 127 UTF-16 units.
-            tooltip: limit(&format!("Agent Deck Preview · {status}"), 60),
+            tooltip: limit(&format!("Agent Deck · {status}"), 60),
             status: limit(&status, 60),
+            web: self
+                .web_error
+                .as_ref()
+                .filter(|_| self.tracker.connected())
+                .map(|error| limit(&format!("視窗：{error}"), 60)),
             waiting: waiting
                 .iter()
                 .take(MENU_ROWS)
@@ -457,6 +479,7 @@ mod tests {
     fn tray_follows_the_sessions() {
         let mut m = model();
         assert_eq!(m.tray().status, "連線中…");
+        assert_eq!(m.tray().badge, Badge::Connecting);
         let rows: Vec<_> = (0..17)
             .map(|i| {
                 format!(r#"{{"id":"s{i}","title":"t{i}","tool":"claude","status":"waiting"}}"#)
@@ -468,12 +491,20 @@ mod tests {
         assert_eq!(tray.waiting[0], (Some("s0".into()), "t0 · claude".into()));
         assert_eq!((tray.more, tray.paused), (2, false));
         assert!(tray.tooltip.contains("17 / 17"));
+        assert_eq!(tray.badge, Badge::Waiting(17));
         m.handle(Action::TogglePause, Instant::now());
         assert!(m.tray().paused && m.tray().status.contains("暫停"));
+        assert_eq!(m.tray().badge, Badge::Paused(17));
         feed(&mut m, r#"OK [{"title":"only title","status":"waiting"}]"#);
         assert_eq!(m.tray().waiting, [(None, "only title".into())]);
+        m.handle(Action::TogglePause, Instant::now());
+        feed(&mut m, "OK []");
+        assert_eq!((m.tray().badge, m.tray().web), (Badge::Quiet, None));
+        feed(&mut m, "WEB FAIL TIMEOUT");
+        assert!(m.tray().web.unwrap().contains("逾時"));
         feed(&mut m, "ERR boom");
         assert!(m.tray().status.contains("boom"));
+        assert_eq!((m.tray().badge, m.tray().web), (Badge::Error, None));
     }
 
     #[test]

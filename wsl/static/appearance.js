@@ -15,6 +15,7 @@
   var root = document.documentElement
 
   var DEFAULTS = {
+    simple: true,         // fewer controls: see the 簡潔版面 rules in desktop.css
     theme: 'dark',        // dark | light | system
     accent: '',           // '' = agent-deck's own (its Tweaks panel), or #rrggbb
     uiFont: '',           // key of UI_FONTS, or 'custom'
@@ -36,6 +37,11 @@
     localSeen: true,      // a waiting local session that was read in this window is drawn idle (agent-deck's web view never records it)
     fastPaste: true,      // Ctrl+V in a terminal pastes the clipboard text (not a raw Ctrl+V for the program to handle)
   }
+  // hidden while the user has not chosen any: web placeholders, and with 簡潔版面 also what Alt+K reaches
+  var HIDE_FULL = DEFAULTS.hiddenTabs
+  var HIDE_SIMPLE = ['command-center', 'mcp', 'skills', 'conductor', 'watchers', 'costs']
+  function hiddenFor(simple) { return (simple ? HIDE_SIMPLE : HIDE_FULL).slice() }
+  function sameTabs(a, b) { return a.slice().sort().join() === b.slice().sort().join() }
   var TABS = [
     ['command-center', 'Command Center'], ['fleet', 'Fleet'], ['mcp', 'MCPs'], ['skills', 'Skills'],
     ['conductor', 'Conductor'], ['watchers', 'Watchers'], ['costs', 'Costs'], ['search', 'Search'], ['archived', 'Archived'],
@@ -90,6 +96,8 @@
     try { a = JSON.parse(localStorage.getItem(KEY) || '{}') || {} } catch (e) { a = {} }
     var o = {}
     for (var k in DEFAULTS) o[k] = (a[k] === undefined || a[k] === null) ? DEFAULTS[k] : a[k]
+    o.simple = o.simple !== false
+    if (!Array.isArray(a.hiddenTabs)) o.hiddenTabs = null
     o.theme = o.theme === 'light' || o.theme === 'system' ? o.theme : 'dark'
     o.accent = /^#[0-9a-fA-F]{6}$/.test(o.accent) ? o.accent : ''
     o.chatSize = num(o.chatSize, 13.5, 11, 20)
@@ -97,7 +105,7 @@
     o.termLine = num(o.termLine, 1, 1, 1.8)
     o.termCursor = /^(block|bar|underline)$/.test(o.termCursor) ? o.termCursor : 'block'
     if (o.termTheme && !find(TERM_THEMES, o.termTheme)) o.termTheme = ''
-    o.hiddenTabs = Array.isArray(o.hiddenTabs) ? o.hiddenTabs.filter(function (t) { return !!find(TABS, t) }) : DEFAULTS.hiddenTabs.slice()
+    o.hiddenTabs = Array.isArray(o.hiddenTabs) ? o.hiddenTabs.filter(function (t) { return !!find(TABS, t) }) : hiddenFor(o.simple)
     o.showUsage = o.showUsage !== false
     o.fastPaste = o.fastPaste !== false
     o.blockSuspend = o.blockSuspend !== false
@@ -112,8 +120,13 @@
   }
   function save(o) {
     var out = {}
-    for (var k in DEFAULTS) if (JSON.stringify(o[k]) !== JSON.stringify(DEFAULTS[k])) out[k] = o[k]
+    for (var k in DEFAULTS) if (k === 'hiddenTabs' ? !sameTabs(o[k], hiddenFor(o.simple)) : JSON.stringify(o[k]) !== JSON.stringify(DEFAULTS[k])) out[k] = o[k]
     try { localStorage.setItem(KEY, JSON.stringify(out)) } catch (e) { /* private mode */ }
+  }
+  // tabs that the user never chose follow the layout
+  function setSimple(o, simple) {
+    if (sameTabs(o.hiddenTabs, hiddenFor(o.simple))) o.hiddenTabs = hiddenFor(simple)
+    o.simple = simple
   }
   function quoteFont(s) { return /[",]/.test(s) || /^[\w-]+$/.test(s) ? s : '"' + s + '"' }
   function uiStack(o) {
@@ -177,12 +190,20 @@
     var hide = o.hiddenTabs.join(' ')
     if (root.getAttribute('data-adk-hide') !== hide) root.setAttribute('data-adk-hide', hide)
     root.classList.toggle('adk-no-usage', !o.showUsage)
+    root.classList.toggle('adk-simple', o.simple)
   }
 
   window.__adkAppearance = {
     KEY: KEY, DEFAULTS: DEFAULTS, TABS: TABS, UI_FONTS: UI_FONTS, MONO_FONTS: MONO_FONTS, TERM_THEMES: TERM_THEMES, ACCENTS: ACCENTS,
-    TERM_DEFAULT_FONT: TERM_DEFAULT_FONT, load: load, save: save, apply: apply, monoStack: monoStack, termTheme: termTheme,
+    TERM_DEFAULT_FONT: TERM_DEFAULT_FONT, load: load, save: save, setSimple: setSimple, apply: apply, monoStack: monoStack, termTheme: termTheme,
   }
+  // 簡潔版面 starts without the right rail. Once only: afterwards agent-deck remembers the user's choice.
+  try {
+    if (load().simple && !localStorage.getItem('adk.railOnce')) {
+      localStorage.setItem('adk.railOnce', '1')
+      localStorage.setItem('agentdeck.rail', '"hidden"')
+    }
+  } catch (e) { /* private mode */ }
   try { apply(load()) } catch (e) { /* never block the page */ }
   try {
     window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', function () {

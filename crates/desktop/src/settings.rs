@@ -13,7 +13,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tauri::{
-    window::Color, AppHandle, Manager, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+    window::Color, AppHandle, Manager, Theme, Url, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent, Wry,
 };
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -38,6 +39,8 @@ const KEYS: &[&str] = &[
     "adk.pvGrid",
     "adk.pvWidth",
     "adk.seenVersion",
+    "adk.railOnce",
+    "agentdeck.rail",
     "theme",
 ];
 
@@ -64,7 +67,7 @@ fn read(path: &Path) -> io::Result<Value> {
 
 fn save(path: &Path, value: &Value) -> io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temp, serde_json::to_vec(value)?)?;
+    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
     fs::rename(temp, path)
 }
 
@@ -95,7 +98,30 @@ fn migrate_settings(old: &Value) -> Value {
     cfg
 }
 
-pub fn init(smoke: bool, migrate: bool) -> io::Result<()> {
+/// The same, plus the profile, which only daily use may take from a file.
+fn live_settings(old: &Value) -> Value {
+    let mut cfg = json!({
+        "Distro": "",
+        "AgentDeckCommand": "agent-deck",
+        "Profile": "",
+        "PollSeconds": 3,
+        "CooldownSeconds": 5,
+        "IgnoreFrom": ["starting"],
+        "WindowWidth": 1200,
+        "WindowHeight": 800,
+    });
+    for (key, value) in migrate_settings(old).as_object().into_iter().flatten() {
+        cfg[key] = value.clone();
+    }
+    if let Some(name) = old["Profile"].as_str().map(str::trim) {
+        if !name.chars().any(char::is_control) {
+            cfg["Profile"] = json!(name);
+        }
+    }
+    cfg
+}
+
+pub fn init(smoke: bool, migrate: bool, live: bool) -> io::Result<()> {
     if smoke {
         // Test the real WebView2 bridge without touching personal preferences.
         let root = std::env::temp_dir().join(format!(
@@ -126,7 +152,12 @@ pub fn init(smoke: bool, migrate: bool) -> io::Result<()> {
     let root = local.join("AgentDeckPreview");
     fs::create_dir_all(&root)?;
     let classic = local.join("AgentDeckDesktop/config.json");
-    let (config, problem) = load(&root.join("settings.json"), migrate.then_some(&classic));
+    let path = root.join("settings.json");
+    let (config, problem) = if live {
+        load_live(&path, &classic, migrate)
+    } else {
+        load(&path, migrate.then_some(&classic))
+    };
     CURRENT
         .set(Settings {
             root,
@@ -168,6 +199,77 @@ fn load(path: &Path, classic: Option<&Path>) -> (Value, Option<&'static str>) {
             json!({}),
             Some("settings.json 無法讀取或格式錯誤，這次使用預設值。"),
         ),
+    }
+}
+
+/// Settings for daily use. The first start takes over those of the PowerShell version, so that
+/// switching needs no setup, and writes every option to the file for the user to edit.
+fn load_live(path: &Path, classic: &Path, migrate: bool) -> (Value, Option<&'static str>) {
+    let current = match read(path) {
+        Ok(value) if !migrate => Some(value),
+        Err(error) if error.kind() != io::ErrorKind::NotFound && !migrate => {
+            return (
+                live_settings(&json!({})),
+                Some("settings.json 無法讀取或格式錯誤，這次使用預設值。"),
+            )
+        }
+        _ => None,
+    };
+    if let Some(value) = &current {
+        if value["Profile"].is_string() {
+            return (live_settings(value), None);
+        }
+    }
+    let mut problem = None;
+    let old = read(classic).unwrap_or_else(|error| {
+        if migrate || error.kind() != io::ErrorKind::NotFound {
+            problem = Some("找不到或無法讀取舊版設定，沒有匯入。");
+        }
+        json!({})
+    });
+    let config = match current {
+        // Written before there was daily use: only the profile is missing.
+        Some(mut value) => {
+            value["Profile"] = old["Profile"].clone();
+            live_settings(&value)
+        }
+        None => live_settings(&old),
+    };
+    if save(path, &config).is_err() {
+        problem = Some("設定無法存檔，只在這次執行中有效。");
+    }
+    (config, problem)
+}
+
+/// Path of a file for the user to open, created if it is missing.
+pub fn user_file(name: &str) -> Option<PathBuf> {
+    let s = CURRENT.get()?;
+    let path = s.root.join(name);
+    if !path.exists() {
+        if name == "settings.json" {
+            save(&path, &live_settings(&s.config)).ok()?;
+        } else {
+            log("log opened");
+        }
+    }
+    Some(path)
+}
+
+pub fn profile() -> Option<String> {
+    let name = CURRENT.get()?.config["Profile"].as_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Colour of the title bar. None follows Windows.
+fn title_theme(prefs: &Value) -> Option<Theme> {
+    let look: Value = prefs["adk.appearance"]
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
+    match look["theme"].as_str() {
+        Some("system") => None,
+        Some("light") => Some(Theme::Light),
+        _ => Some(Theme::Dark),
     }
 }
 
@@ -377,6 +479,7 @@ pub fn prepare<'a>(
             s.config["WindowHeight"].as_f64().unwrap_or(800.),
         )
         .background_color(background)
+        .theme(title_theme(&saved))
         .initialization_script(script)
         .initialization_script(loading_script(ports, 10_000, dark))
 }
@@ -443,11 +546,14 @@ pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
             }
         }
     });
+    let owner = window.clone();
     window.with_webview(move |webview| {
         // SAFETY: WebView2 callbacks use their owning thread. take_pwstr consumes
         // each successful COM allocation exactly once.
         unsafe {
             let mut latest = Latest::default();
+            let mut titled =
+                title_theme(&read(&s.root.join("preferences.json")).unwrap_or_else(|_| json!({})));
             let handler = WebMessageReceivedEventHandler::create(Box::new(move |core, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
@@ -470,6 +576,11 @@ pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
                 };
                 if save(&s.root.join("preferences.json"), &prefs).is_err() {
                     log("preferences write failed");
+                }
+                let theme = title_theme(&prefs);
+                if titled != theme {
+                    titled = theme;
+                    let _ = owner.set_theme(theme);
                 }
                 let port = Url::parse(&source).ok().and_then(|url| url.port());
                 if let (Some(core), Some(port)) = (core, port) {
@@ -545,6 +656,43 @@ mod tests {
             fs::remove_file(file).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn daily_use_takes_over_the_old_settings_once() {
+        let dir = std::env::temp_dir().join(format!("adk-live-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (path, classic) = (dir.join("settings.json"), dir.join("config.json"));
+        // A new user: every option is written with its default.
+        let (config, problem) = load_live(&path, &classic, false);
+        assert_eq!((config["Profile"].as_str(), problem), (Some(""), None));
+        assert_eq!(read(&path).unwrap(), config);
+        // Settings imported before daily use existed only lack the profile.
+        fs::write(&path, r#"{"PollSeconds":7}"#).unwrap();
+        let old = r#"{"Profile":" work ","PollSeconds":9,"Token":"secret","Port":8440}"#;
+        fs::write(&classic, old).unwrap();
+        let (config, _) = load_live(&path, &classic, false);
+        assert!(config["Profile"] == "work" && config["PollSeconds"] == 7);
+        assert!(config.get("Token").is_none() && config.get("Port").is_none());
+        // Later changes here win over the old file, also an emptied profile.
+        fs::write(&path, r#"{"Profile":""}"#).unwrap();
+        assert_eq!(load_live(&path, &classic, false).0["Profile"], "");
+        assert_eq!(load_live(&path, &classic, true).0["Profile"], "work");
+        let broken = r#"{"Profile":"x",}"#;
+        fs::write(&path, broken).unwrap();
+        let (config, problem) = load_live(&path, &classic, false);
+        assert!(config["Profile"] == "" && problem.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_title_bar_follows_the_page() {
+        let look = |text: &str| title_theme(&json!({ "adk.appearance": text }));
+        assert_eq!(title_theme(&json!({})), Some(Theme::Dark));
+        assert_eq!(look("{"), Some(Theme::Dark));
+        assert_eq!(look(r#"{"theme":"light"}"#), Some(Theme::Light));
+        assert_eq!(look(r#"{"theme":"system"}"#), None);
     }
 
     #[test]

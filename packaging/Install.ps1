@@ -1,8 +1,10 @@
-# Run from an extracted AgentDeckPreview.zip. No elevation or changes to the classic launcher.
+# Run from an extracted AgentDeckPreview.zip, usually through Install.cmd. No elevation.
+# The PowerShell version stays installed. Only its login shortcut is set aside, and -Uninstall puts it back.
 [CmdletBinding(DefaultParameterSetName='Install')]
 param(
     [Parameter(ParameterSetName='Install')][switch]$Startup,
     [Parameter(ParameterSetName='Install')][switch]$Demo,
+    [Parameter(ParameterSetName='Install')][switch]$Launch,
     [Parameter(Mandatory,ParameterSetName='Rollback')][switch]$Rollback,
     [Parameter(Mandatory,ParameterSetName='Uninstall')][switch]$Uninstall,
     [switch]$Sandbox
@@ -21,8 +23,10 @@ if ($Sandbox) {
     $startupFolder = [Environment]::GetFolderPath('Startup')
 }
 $homeDir = Join-Path $base 'Programs\AgentDeckPreview'
-$menu = Join-Path $programs 'Agent Deck Preview.lnk'
-$login = Join-Path $startupFolder 'Agent Deck Preview.lnk'
+$menu = Join-Path $programs 'Agent Deck (Rust).lnk'
+$login = Join-Path $startupFolder 'Agent Deck (Rust).lnk'
+$classicLogin = Join-Path $startupFolder 'Agent Deck.lnk'
+$classicBackup = Join-Path $base 'AgentDeckPreview\classic-startup.lnk'
 $assets = @('adk-preview.exe','adk-backend','WebView2Loader.dll','LICENSE','VERSION','docs\rust-preview.md',
     'preview\server.py','preview\demo-agent-deck.py','preview\sessions.json','preview\index.html',
     'wsl\static\desktop.css','wsl\static\desktop.js','wsl\static\chat.html','wsl\static\appearance.js')
@@ -65,6 +69,12 @@ function Set-PreviewLink([string]$Path, [string]$Target, [string]$Flags) {
     } finally {
         if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
     }
+}
+
+# True only for the login shortcut that the PowerShell version creates.
+function Test-ClassicLogin {
+    if (!(Test-Path -LiteralPath $classicLogin)) { return $false }
+    return $shell.CreateShortcut($classicLogin).Arguments -like '*AgentDeckDesktop.vbs*'
 }
 
 function Test-Ready([string]$Path) {
@@ -121,7 +131,14 @@ if ($Uninstall) {
     foreach ($slot in $slots) {
         if (Test-Path -LiteralPath $slot) { Write-Warning "Kept files that do not belong to the preview in $slot" }
     }
-    Write-Output 'Removed preview binaries and shortcuts. Preferences and WebView2 data were preserved.'
+    if (Test-Path -LiteralPath $classicBackup) {
+        if (Test-Path -LiteralPath $classicLogin) { Remove-Item -LiteralPath $classicBackup }
+        else {
+            Move-Item -LiteralPath $classicBackup -Destination $classicLogin
+            Write-Output 'The PowerShell version starts at login again.'
+        }
+    }
+    Write-Output 'Removed the Rust version and its shortcuts. Preferences and WebView2 data were preserved.'
     return
 }
 $index = if ($current -and $current.TargetPath -eq $targets[0]) { 1 } else { 0 }
@@ -132,8 +149,6 @@ if ($Rollback) {
     foreach ($file in $assets) {
         if (![IO.File]::Exists((Join-Path $next $file))) { throw "Incomplete rollback version: $file" }
     }
-    $Demo = $current.Arguments -eq '--wsl'
-    $Startup = [bool]$oldLogin
 } else {
     foreach ($file in $assets) {
         $src = Join-Path $PSScriptRoot $file
@@ -152,7 +167,10 @@ if ($Rollback) {
         throw
     }
 }
-$flags = if ($Demo) { '--wsl' } else { '' }
+$flags = if ($Rollback) { $current.Arguments } elseif ($Demo) { '--wsl' } else { '--live' }
+# The first install takes over starting at login. Later ones keep what was chosen in the tray menu.
+$takeOver = !$current -and !$Demo -and (Test-ClassicLogin)
+$Startup = $Startup -or $takeOver -or [bool]$oldLogin
 try {
     if ($Startup) { Set-PreviewLink $login $exe ("--background $flags".Trim()) }
     else { Set-PreviewLink $login '' '' }
@@ -162,4 +180,15 @@ try {
     else { Set-PreviewLink $login '' '' }
     throw
 }
-Write-Output "Agent Deck Preview is ready at $exe"
+if ($takeOver) {
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $classicBackup)) | Out-Null
+    Move-Item -LiteralPath $classicLogin -Destination $classicBackup -Force
+    Write-Output 'The Rust version now starts at login instead of the PowerShell version.'
+}
+Write-Output "Agent Deck (Rust) is ready at $exe"
+if (!$Sandbox -and !$Demo) {
+    $classic = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*AgentDeckDesktop.ps1*' }
+    if ($classic) { Write-Warning 'The PowerShell version is still running. Quit it from its tray icon, or every notification appears twice.' }
+}
+if ($Launch) { Start-Process -FilePath $menu }

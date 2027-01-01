@@ -20,6 +20,8 @@ try {
         'adk-preview.exe' = Join-Path $release 'adk-preview.exe'
         'WebView2Loader.dll' = $loader.FullName
         'Install.ps1' = Join-Path $PSScriptRoot 'Install.ps1'
+        'Install.cmd' = Join-Path $PSScriptRoot 'Install.cmd'
+        'Uninstall.cmd' = Join-Path $PSScriptRoot 'Uninstall.cmd'
         'README.md' = Join-Path $PSScriptRoot 'README.md'
     }
     foreach ($file in 'LICENSE','VERSION','docs/rust-preview.md','preview/server.py','preview/demo-agent-deck.py',

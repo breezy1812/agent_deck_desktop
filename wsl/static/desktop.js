@@ -3347,7 +3347,8 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
   }
   function apSet(key, value, quiet) {   // quiet: keep the panel as it is (typing, dragging a slider)
     var o = AP.load()
-    o[key] = value
+    if (key === 'simple') AP.setSimple(o, value)
+    else o[key] = value
     AP.save(o)
     AP.apply(AP.load())
     if (/^(monoFont|monoFontCustom|termSize|termLine|termTheme|termCursor)$/.test(key)) apUpdateTerms()
@@ -3417,6 +3418,8 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
     if (!ap.el || !AP) return
     var o = AP.load()
     var body = el('div', 'adk-ap-body')
+    body.appendChild(apRow('版面', apSeg('simple', [[true, '簡潔'], [false, '完整']], o.simple),
+      '簡潔：收起少用的分頁、按鈕和狀態列資訊；連線中斷時仍會提示'))
     body.appendChild(apRow('主題', apSeg('theme', [['dark', '深色'], ['light', '淺色'], ['system', '跟隨 Windows']], o.theme)))
     var sw = el('div', 'adk-ap-swatches')
     AP.ACCENTS.forEach(function (a) {
@@ -4454,6 +4457,12 @@ Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js
         h.appendChild(part)
       })
       h.addEventListener('click', function (e) { e.stopPropagation(); ksToggle() })
+    }
+    // 簡潔版面 hides the healthy connection state only
+    var ws = footer.querySelector(':scope > .fseg')
+    if (ws) {
+      var ok = /connected$/.test(ws.textContent) && !/disconnected$/.test(ws.textContent)
+      if (ws.hasAttribute('data-adk-alert') === ok) ws.toggleAttribute('data-adk-alert', !ok)
     }
     var first = footer.querySelector(':scope > .adk-usage, :scope > .adk-ap-btn, :scope > .adk-ver')
     if (h.parentNode !== footer || (first && h.nextElementSibling !== first)) footer.insertBefore(h, first)

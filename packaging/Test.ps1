@@ -5,7 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $temp = Join-Path $PSScriptRoot ('test-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($temp) | Out-Null
 try {
-    foreach ($rel in 'packaging\Build.ps1','packaging\Install.ps1','packaging\README.md','LICENSE','VERSION','docs\rust-preview.md',
+    foreach ($rel in 'packaging\Build.ps1','packaging\Install.ps1','packaging\Install.cmd','packaging\Uninstall.cmd','packaging\README.md','LICENSE','VERSION','docs\rust-preview.md',
         'preview\server.py','preview\demo-agent-deck.py','preview\sessions.json','preview\index.html',
         'wsl\static\desktop.css','wsl\static\desktop.js','wsl\static\chat.html','wsl\static\appearance.js') {
         $dest = Join-Path $temp $rel
@@ -26,17 +26,19 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $folder)
     $install = Join-Path $folder 'Install.ps1'
     $sandbox = Join-Path $folder '.sandbox'
-    $menu = Join-Path $sandbox 'Menu\Agent Deck Preview.lnk'
-    $login = Join-Path $sandbox 'Startup\Agent Deck Preview.lnk'
+    $menu = Join-Path $sandbox 'Menu\Agent Deck (Rust).lnk'
+    $login = Join-Path $sandbox 'Startup\Agent Deck (Rust).lnk'
     $shell = New-Object -ComObject WScript.Shell
     & $install -Sandbox
     if ((Test-Path $login) -or ![IO.File]::Exists($menu)) { throw 'Wrong first install shortcuts' }
+    if ($shell.CreateShortcut($menu).Arguments -ne '--live') { throw 'Wrong default mode' }
     [IO.File]::WriteAllText((Join-Path $folder 'adk-preview.exe'), 'second')
     & $install -Sandbox -Demo -Startup
     if ($shell.CreateShortcut($login).Arguments -ne '--background --wsl') { throw 'Wrong startup arguments' }
     if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'second') { throw 'Update failed' }
     & $install -Sandbox -Rollback
     if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'first') { throw 'Rollback failed' }
+    if ($shell.CreateShortcut($menu).Arguments -ne '--wsl' -or !(Test-Path $login)) { throw 'Rollback changed the options' }
     # Partial packages must leave the selected application and fallback intact.
     [IO.File]::Delete((Join-Path $folder 'preview\index.html'))
     $failed = $false
@@ -79,6 +81,27 @@ try {
     & $install -Sandbox
     & $install -Sandbox -Uninstall
     if (Test-Path $slots) { throw 'Removal of a single version failed' }
+    # Starting at login moves from the PowerShell version to this one, and back.
+    $classic = Join-Path $sandbox 'Startup\Agent Deck.lnk'
+    function New-Login([string]$Flags) {
+        $link = $shell.CreateShortcut($classic)
+        $link.TargetPath = "$env:SystemRoot\System32\wscript.exe"
+        $link.Arguments = $Flags
+        $link.Save()
+    }
+    New-Login '"C:\x\AgentDeckDesktop.vbs" -Background'
+    $before = [IO.File]::ReadAllBytes($classic)
+    & $install -Sandbox
+    if ((Test-Path $classic) -or $shell.CreateShortcut($login).Arguments -ne '--background --live') { throw 'Login was not taken over' }
+    Remove-Item -LiteralPath $login
+    & $install -Sandbox
+    if (Test-Path $login) { throw 'An update turned login startup on again' }
+    & $install -Sandbox -Uninstall
+    if ((Test-Path $login) -or (Compare-Object $before ([IO.File]::ReadAllBytes($classic)))) { throw 'The old login shortcut was not restored' }
+    New-Login 'something else'
+    & $install -Sandbox
+    if (!(Test-Path $classic) -or (Test-Path $login)) { throw 'Touched an unrelated shortcut' }
+    & $install -Sandbox -Uninstall
     Write-Output 'Package, install, update, startup, rollback and uninstall passed in sandbox.'
 } finally {
     $actual = (Resolve-Path -LiteralPath $temp).Path

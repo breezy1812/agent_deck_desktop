@@ -737,3 +737,37 @@ html.adk-desktop .app .footer > .fkbd:not([class*="adk-"]) { display: none; }
   .adk-spec { display: none; }
   .adk-tilt, .adk-look, .adk-fill.go { transition: none; }
 }
+
+/* ---------- 簡潔版面 (外觀 → 版面): hides what is rarely used, never what warns ---------- */
+html.adk-simple .topbar .brand-text .dim,
+html.adk-simple .topbar .top-version:not(:has(.top-version-update)),
+html.adk-simple .topbar .top-search .kbd,
+html.adk-simple .topbar .conn-pill[title="ws · live"],
+html.adk-simple .topbar .top-right > span.icon-btn,
+html.adk-simple .topbar [data-testid="toast-history-toggle"],
+html.adk-simple .topbar .icon-btn[title="Tweaks"],
+html.adk-simple .work-head .path .kind,
+html.adk-simple .work-head .path .kind + .seg,
+html.adk-simple .work-head .btn .kbd,
+html.adk-simple .side-filter .side-chip:not(.on),
+html.adk-simple .term-strip:not(:has(button)),
+html.adk-simple .footer > .fseg:not(.fusage):not([data-adk-alert]),
+html.adk-simple .footer .adk-hints .adk-hk:not(:last-child),
+html.adk-simple .footer .adk-ver:not(.adk-stale) { display: none !important; }
+html.adk-simple .topbar .top-right { border-left: 0; }
+html.adk-simple .topbar .top-brand { border-right: 0; }
+html.adk-simple .term-wrap { padding: 10px; gap: 8px; }
+/* rows: the tool name is plain text, details and remote actions appear under the pointer */
+html.adk-simple .sidebar .sess .meta { border-color: transparent; background: transparent; padding-right: 0; }
+html.adk-simple .sidebar .sess .meta .tag { border-color: transparent; background: transparent; color: var(--muted, #888); }
+html.adk-simple .sidebar .sess:not(:hover):not(.exp) .row-chev { visibility: hidden; }
+html.adk-simple .adk-remotes .adk-rhead .adk-rrestart { white-space: nowrap; margin-block: -3px; }
+html.adk-simple .adk-remotes .adk-rhead:not(:hover):not(:focus-within) .adk-rrestart:not(:disabled) { opacity: 0; position: absolute; pointer-events: none; }
+html.adk-simple .adk-remotes .adk-rhead:is(:hover, :focus-within) .adk-rstate.online,
+html.adk-simple .adk-remotes .adk-rhead:is(:hover, :focus-within) > .badge { display: none; }
+/* the rail is off by default. When opened it stays darker than the work area */
+html.adk-simple:not([data-theme="light"]) .rightrail { background: #0d0e15; }
+html.adk-simple:not([data-theme="light"]) .rightrail :is(.card, .rail-card, section) { background: #12131c; }
+
+/* agent-deck gives the bar a height of 56px in a shorter row, so it covers the headings below it */
+html.adk-desktop .app > .topbar { height: auto; min-height: 0; }
