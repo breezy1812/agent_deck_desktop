@@ -10,6 +10,46 @@
 //  7. 外觀 (Alt+,), conversation search (Ctrl+Shift+F), quota in the status bar, tables → Markdown / Excel.
 //  8. Discoverability: Desktop hints in the status bar, F1 cheat sheet, extra rows in agent-deck's Ctrl+K.
 // Everything degrades quietly: if agent-deck's markup changes, the page works as before.
+
+// The session picker uses server IDs when available and the static list otherwise.
+Promise.all([import('/static/app/modelCatalog.js'), import('/static/app/state.js')])
+  .then(function ([catalog, state]) {
+    const additions = {
+      codex: [
+        ['gpt-6.3-astra', 'GPT-6.3 Astra'],
+        ['gpt-6.2-astra', 'GPT-6.2 Astra'],
+        ['gpt-6.2-sol', 'GPT-6.2 Sol'],
+        ['gpt-6.1-terra', 'GPT-6.1 Terra'],
+        ['gpt-6.1-sol', 'GPT-6.1 Sol']
+      ],
+      claude: [
+        ['claude-opus-5-6', 'Claude Opus 5.6'],
+        ['claude-sonnet-5-6', 'Claude Sonnet 5.6'],
+        ['claude-fable-5-2', 'Claude Fable 5.2'],
+        ['claude-sonnet-5-5', 'Claude Sonnet 5.5'],
+        ['claude-haiku-5-5', 'Claude Haiku 5.5']
+      ]
+    }
+    for (const [tool, rows] of Object.entries(additions)) {
+      const options = catalog.MODEL_ID_CATALOG[tool]
+      const known = new Set(options.map(option => option.value))
+      options.unshift(...rows.filter(([id]) => !known.has(id)).map(([value, label]) => ({ value, label })))
+    }
+    const signal = state.modelCatalogSignal
+    signal.subscribe(function (current) {
+      const next = { ...current }
+      let changed = false
+      for (const [tool, rows] of Object.entries(additions)) {
+        const entry = next[tool]
+        if (!entry || !Array.isArray(entry.models) || !entry.models.length) continue
+        const missing = rows.map(([id]) => id).filter(id => !entry.models.includes(id))
+        if (!missing.length) continue
+        next[tool] = { ...entry, models: missing.concat(entry.models) }
+        changed = true
+      }
+      if (changed) signal.value = next
+    })
+  }).catch(function () {});
 (function () {
   'use strict'
   if (window.__adkDesktop) return
