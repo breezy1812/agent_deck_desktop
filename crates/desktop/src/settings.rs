@@ -4,19 +4,26 @@ use adk_core::Tracker;
 use adk_watcher::Config;
 use serde_json::{json, Value};
 use std::{
+    cell::RefCell,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{mpsc, OnceLock},
     time::{Duration, SystemTime},
 };
 use tauri::{AppHandle, Manager, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
-use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
-use windows::core::PWSTR;
+use webview2_com::{
+    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    Microsoft::Web::WebView2::Win32::ICoreWebView2, WebMessageReceivedEventHandler,
+};
+use windows::core::{HSTRING, PWSTR};
 
 struct Settings {
     root: PathBuf,
     config: Value,
+    /// Something in the settings was ignored. Shown to the user once.
+    problem: Option<&'static str>,
 }
 
 static CURRENT: OnceLock<Settings> = OnceLock::new();
@@ -106,6 +113,7 @@ pub fn init(smoke: bool, migrate: bool) -> io::Result<()> {
             .set(Settings {
                 root,
                 config: json!({}),
+                problem: None,
             })
             .map_err(|_| io::Error::other("settings already initialized"))?;
         return Ok(());
@@ -115,21 +123,58 @@ pub fn init(smoke: bool, migrate: bool) -> io::Result<()> {
     );
     let root = local.join("AgentDeckPreview");
     fs::create_dir_all(&root)?;
-    let path = root.join("settings.json");
-    let config = if migrate {
-        let copied = migrate_settings(&read(&local.join("AgentDeckDesktop/config.json"))?);
-        save(&path, &copied)?;
-        copied
-    } else if path.exists() {
-        migrate_settings(&read(&path)?)
-    } else {
-        json!({})
-    };
+    let classic = local.join("AgentDeckDesktop/config.json");
+    let (config, problem) = load(&root.join("settings.json"), migrate.then_some(&classic));
     CURRENT
-        .set(Settings { root, config })
+        .set(Settings {
+            root,
+            config,
+            problem,
+        })
         .map_err(|_| io::Error::other("settings already initialized"))?;
     log("preview started");
+    if problem.is_some() {
+        log("settings problem");
+    }
     Ok(())
+}
+
+pub fn problem() -> Option<&'static str> {
+    CURRENT.get()?.problem
+}
+
+/// A broken file must not keep the preview from starting: a release build has no console, so
+/// nobody would see why. The file is left as it is for the user to repair.
+fn load(path: &Path, classic: Option<&Path>) -> (Value, Option<&'static str>) {
+    let mut problem = None;
+    if let Some(classic) = classic {
+        match read(classic) {
+            Ok(old) => {
+                let copied = migrate_settings(&old);
+                let problem = save(path, &copied)
+                    .is_err()
+                    .then_some("匯入的舊版設定無法存檔，只在這次執行中有效。");
+                return (copied, problem);
+            }
+            Err(_) => problem = Some("找不到或無法讀取舊版設定，沒有匯入。"),
+        }
+    }
+    match read(path) {
+        Ok(value) => (migrate_settings(&value), problem),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (json!({}), problem),
+        Err(_) => (
+            json!({}),
+            Some("settings.json 無法讀取或格式錯誤，這次使用預設值。"),
+        ),
+    }
+}
+
+/// Smoke test only: whether the saved preferences contain this value.
+pub fn saved(key: &str, value: &str) -> bool {
+    CURRENT
+        .get()
+        .and_then(|s| read(&s.root.join("preferences.json")).ok())
+        .is_some_and(|p| p[key] == value)
 }
 
 pub fn smoke_saved() -> bool {
@@ -216,6 +261,86 @@ fn preferences(value: &Value) -> Option<Value> {
     Some(value.clone())
 }
 
+/// `port` is where the preferences were saved, 0 when they come from disk.
+fn restore_script(ports: &[u16], serial: u64, port: u16, prefs: &Value, install: bool) -> String {
+    format!(
+        "{}({}, {}, {}, {install});",
+        include_str!("settings.js").trim(),
+        json!(ports),
+        json!(KEYS),
+        json!({"serial": serial, "port": port, "prefs": prefs}),
+    )
+}
+
+/// Gives later pages the newest preferences. The window moves to another port, with separate
+/// storage, when the proxy fails or returns.
+#[derive(Default)]
+struct Latest {
+    saved: Option<(u16, Value)>,
+    serial: u64,
+    /// Script id to remove once its successor is in place.
+    script: Rc<RefCell<Option<HSTRING>>>,
+}
+
+impl Latest {
+    /// # Safety
+    /// Must run on the thread that owns the WebView.
+    unsafe fn update(
+        &mut self,
+        core: &ICoreWebView2,
+        ports: &[u16],
+        port: u16,
+        prefs: Value,
+    ) -> windows::core::Result<()> {
+        let next = Some((port, prefs));
+        if self.saved == next {
+            return Ok(());
+        }
+        self.saved = next;
+        self.serial += 1;
+        let Some((port, prefs)) = &self.saved else {
+            return Ok(());
+        };
+        // The script from `prepare` is number 1.
+        let script = HSTRING::from(restore_script(ports, self.serial + 1, *port, prefs, false));
+        let (owner, current) = (core.clone(), self.script.clone());
+        let installed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |result, id| {
+                result?;
+                if let Some(old) = current.replace(Some(HSTRING::from(id))) {
+                    owner.RemoveScriptToExecuteOnDocumentCreated(&old)?;
+                }
+                Ok(())
+            },
+        ));
+        core.AddScriptToExecuteOnDocumentCreated(&script, &installed)
+    }
+}
+
+/// Position and size that are reachable on the current monitors, each [x, y, width, height].
+fn place([x, y, w, h]: [i32; 4], areas: &[[i32; 4]]) -> Option<[i32; 4]> {
+    // Windows counts an invisible resize border, so a snapped window starts left of its monitor.
+    const BORDER: i32 = 16;
+    let overlap = |from: i32, len: i32, start: i32, size: i32| -> i64 {
+        let end = (i64::from(from) + i64::from(len)).min(i64::from(start) + i64::from(size));
+        (end - i64::from(from.max(start))).max(0)
+    };
+    let (shared, [left, top, width, height]) = areas
+        .iter()
+        .map(|a| (overlap(x, w, a[0], a[2]) * overlap(y, h, a[1], a[3]), *a))
+        .max_by_key(|(shared, _)| *shared)?;
+    if shared == 0 {
+        return None;
+    }
+    let (w, h) = (w.max(400).min(width), h.max(300).min(height));
+    Some([
+        x.min(left + width - w).max(left - BORDER),
+        y.min(top + height - h).max(top),
+        w,
+        h,
+    ])
+}
+
 pub fn prepare<'a>(
     builder: WebviewWindowBuilder<'a, Wry, AppHandle>,
     ports: &[u16],
@@ -227,13 +352,7 @@ pub fn prepare<'a>(
         .ok()
         .and_then(|v| preferences(&v))
         .unwrap_or_else(|| json!({}));
-    let script = format!(
-        "{}({}, {}, {});",
-        include_str!("settings.js").trim(),
-        json!(ports),
-        json!(KEYS),
-        saved
-    );
+    let script = restore_script(ports, 1, 0, &saved, true);
     builder
         .inner_size(
             s.config["WindowWidth"].as_f64().unwrap_or(1200.),
@@ -249,20 +368,19 @@ pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
     let state = s.root.join("window.json");
     if let Ok(value) = read(&state) {
         if let Ok([x, y, w, h]) = serde_json::from_value::<[i32; 4]>(value["rect"].clone()) {
-            for monitor in window.available_monitors().unwrap_or_default() {
-                let area = monitor.work_area();
-                let (left, top) = (area.position.x, area.position.y);
-                let (width, height) = (area.size.width as i32, area.size.height as i32);
-                if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
-                    let w = w.max(400).min(width);
-                    let h = h.max(300).min(height);
-                    let _ = window.set_position(tauri::PhysicalPosition::new(
-                        x.min(left + width - w),
-                        y.min(top + height - h),
-                    ));
-                    let _ = window.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
-                    break;
-                }
+            let areas: Vec<_> = window
+                .available_monitors()
+                .unwrap_or_default()
+                .iter()
+                .map(|monitor| {
+                    let area = monitor.work_area();
+                    let (width, height) = (area.size.width as i32, area.size.height as i32);
+                    [area.position.x, area.position.y, width, height]
+                })
+                .collect();
+            if let Some([x, y, w, h]) = place([x, y, w, h], &areas) {
+                let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+                let _ = window.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
             }
         }
         if value["maximized"] == true {
@@ -309,11 +427,13 @@ pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
         // SAFETY: WebView2 callbacks use their owning thread. take_pwstr consumes
         // each successful COM allocation exactly once.
         unsafe {
-            let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            let mut latest = Latest::default();
+            let handler = WebMessageReceivedEventHandler::create(Box::new(move |core, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 args.Source(&mut uri)?;
-                if !allowed(&take_pwstr(uri), &ports) {
+                let source = take_pwstr(uri);
+                if !allowed(&source, &ports) {
                     return Ok(());
                 }
                 let mut text = PWSTR::null();
@@ -330,6 +450,12 @@ pub fn attach(window: &WebviewWindow, ports: Vec<u16>) -> tauri::Result<()> {
                 };
                 if save(&s.root.join("preferences.json"), &prefs).is_err() {
                     log("preferences write failed");
+                }
+                let port = Url::parse(&source).ok().and_then(|url| url.port());
+                if let (Some(core), Some(port)) = (core, port) {
+                    if latest.update(&core, &ports, port, prefs).is_err() {
+                        log("preferences refresh failed");
+                    }
                 }
                 Ok(())
             }));
@@ -373,6 +499,58 @@ mod tests {
         assert!(preferences(&json!({"adk.splitRatio":"0.42","adk.sideTab":"pend"})).is_some());
         assert!(preferences(&json!({"AgentDeckCommand":"other"})).is_none());
         assert!(preferences(&json!({"adk.appearance":"x".repeat(8200)})).is_none());
+    }
+
+    #[test]
+    fn broken_settings_fall_back_to_defaults_with_a_message() {
+        let dir = std::env::temp_dir().join(format!("adk-settings-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (path, classic) = (dir.join("settings.json"), dir.join("config.json"));
+        assert_eq!(load(&path, None), (json!({}), None));
+        // Nothing to import: say so, and keep using the current settings.
+        fs::write(&path, r#"{"PollSeconds":3}"#).unwrap();
+        let (config, problem) = load(&path, Some(&classic));
+        assert!(config == json!({"PollSeconds":3}) && problem.unwrap().contains("匯入"));
+        let broken = r#"{"PollSeconds":3,}"#;
+        fs::write(&path, broken).unwrap();
+        let (config, problem) = load(&path, None);
+        assert!(config == json!({}) && problem.unwrap().contains("settings.json"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        // A successful import replaces the broken file.
+        fs::write(&classic, r#"{"PollSeconds":9,"Token":"secret"}"#).unwrap();
+        let expected = json!({"PollSeconds":9});
+        assert_eq!(load(&path, Some(&classic)), (expected.clone(), None));
+        assert_eq!(load(&path, None), (expected, None));
+        for file in [path, classic] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_return_to_the_monitor_that_showed_them() {
+        let main = [0, 0, 1920, 1040];
+        let left = [-1920, 0, 1920, 1040];
+        // Snapped to the left half, with the invisible border outside the monitor.
+        let snapped = [-7, 0, 960, 1008];
+        assert_eq!(place(snapped, &[main]), Some(snapped));
+        assert_eq!(place(snapped, &[left, main]), Some(snapped));
+        assert_eq!(
+            place([-1500, 50, 800, 600], &[main, left]),
+            Some([-1500, 50, 800, 600])
+        );
+        // Partly outside, larger than the monitor, and on a monitor that is gone.
+        assert_eq!(
+            place([1800, 900, 800, 600], &[main]),
+            Some([1120, 440, 800, 600])
+        );
+        assert_eq!(
+            place([-300, -40, 4000, 3000], &[main]),
+            Some([-16, 0, 1920, 1040])
+        );
+        assert_eq!(place([-1500, 50, 800, 600], &[main]), None);
+        assert_eq!(place([i32::MAX, 0, i32::MAX, 1], &[main]), None);
+        assert_eq!(place(snapped, &[]), None);
     }
 
     #[test]

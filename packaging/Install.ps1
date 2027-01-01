@@ -67,12 +67,28 @@ function Set-PreviewLink([string]$Path, [string]$Target, [string]$Flags) {
     }
 }
 
+function Test-Ready([string]$Path) {
+    $marker = Join-Path $Path '.ready'
+    return [IO.File]::Exists($marker) -and [IO.File]::ReadAllText($marker) -eq 'AgentDeckPreview'
+}
+
+# Anything that this installer did not put there.
+function Get-UnknownItem([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    Get-ChildItem -LiteralPath $Path -Recurse -Force |
+        ForEach-Object { $_.FullName.Substring($Path.Length + 1) } |
+        Where-Object { $_ -notin ($assets + $folders + '.ready') }
+}
+
 function Remove-PreviewSlot([string]$Path) {
     if ($Path -notin $slots) { throw 'Invalid slot' }
-    foreach ($file in @('.ready') + $assets) {
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    foreach ($file in $assets) {
         $dest = Join-Path $Path $file
         if ([IO.File]::Exists($dest)) { [IO.File]::Delete($dest) }
     }
+    # Last, and only when nothing unknown remains, so an interrupted removal can be repeated.
+    if (!(Get-UnknownItem $Path)) { [IO.File]::Delete((Join-Path $Path '.ready')) }
     foreach ($dir in 'wsl\static','wsl','preview','docs','.') {
         $dest = Join-Path $Path $dir
         if ([IO.Directory]::Exists($dest) -and ![IO.Directory]::GetFileSystemEntries($dest).Length) {
@@ -85,8 +101,9 @@ Assert-PlainPath $homeDir
 foreach ($slot in $slots) {
     Assert-PlainPath $slot
     foreach ($rel in $folders + $assets + '.ready') { Assert-PlainPath (Join-Path $slot $rel) }
-    if ((Test-Path -LiteralPath $slot) -and (![IO.File]::Exists((Join-Path $slot '.ready')) -or [IO.File]::ReadAllText((Join-Path $slot '.ready')) -ne 'AgentDeckPreview')) {
-        throw "Unrecognized or incomplete install at $slot"
+    # An interrupted install has no marker yet. Accept it if it holds nothing but our own files.
+    if ((Test-Path -LiteralPath $slot) -and !(Test-Ready $slot) -and (Get-UnknownItem $slot)) {
+        throw "Unrecognized files at $slot"
     }
 }
 if (Get-Process -Name 'adk-preview' -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $targets }) {
@@ -101,6 +118,9 @@ if ($Uninstall) {
     if ([IO.Directory]::Exists($homeDir) -and ![IO.Directory]::GetFileSystemEntries($homeDir).Length) {
         [IO.Directory]::Delete($homeDir)
     }
+    foreach ($slot in $slots) {
+        if (Test-Path -LiteralPath $slot) { Write-Warning "Kept files that do not belong to the preview in $slot" }
+    }
     Write-Output 'Removed preview binaries and shortcuts. Preferences and WebView2 data were preserved.'
     return
 }
@@ -108,7 +128,7 @@ $index = if ($current -and $current.TargetPath -eq $targets[0]) { 1 } else { 0 }
 $next = $slots[$index]
 $exe = $targets[$index]
 if ($Rollback) {
-    if (!$current -or ![IO.File]::Exists((Join-Path $next '.ready'))) { throw 'No alternate version available.' }
+    if (!$current -or !(Test-Ready $next)) { throw 'No alternate version available.' }
     foreach ($file in $assets) {
         if (![IO.File]::Exists((Join-Path $next $file))) { throw "Incomplete rollback version: $file" }
     }

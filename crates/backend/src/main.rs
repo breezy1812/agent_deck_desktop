@@ -9,14 +9,14 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
-    time::timeout,
+    time::{sleep_until, timeout, Instant},
 };
 
 const HEADER_LIMIT: usize = 64 * 1024;
@@ -188,14 +188,50 @@ async fn reply(client: &mut TcpStream, status: &str, mime: &str, bytes: &[u8]) -
 async fn pump(
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    active: &Mutex<Instant>,
 ) -> io::Result<()> {
     let mut bytes = [0; 16384];
     loop {
-        let n = timeout(IDLE, reader.read(&mut bytes)).await??;
+        let n = reader.read(&mut bytes).await?;
         if n == 0 {
             return Ok(());
         }
-        timeout(IO_TIMEOUT, writer.write_all(&bytes[..n])).await??;
+        *active.lock().unwrap() = Instant::now();
+        let mut rest = &bytes[..n];
+        while !rest.is_empty() {
+            // May wait long: the browser stops reading while a download or video is paused.
+            let sent = writer.write(rest).await?;
+            if sent == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            *active.lock().unwrap() = Instant::now();
+            rest = &rest[sent..];
+        }
+    }
+}
+
+/// Copy both ways until either side ends, or nothing moved in either direction for `IDLE`.
+/// Streams such as SSE and downloads are silent in one direction for their whole life.
+async fn relay(
+    (client_read, client_write): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (server_read, server_write): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    let active = Mutex::new(Instant::now());
+    let idle = async {
+        loop {
+            let end = *active.lock().unwrap() + IDLE;
+            if end <= Instant::now() {
+                return;
+            }
+            sleep_until(end).await;
+        }
+    };
+    // Match the one-request-per-connection browser contract of adk_proxy.py.
+    // End both directions promptly on tab disconnect, including idle SSE streams.
+    tokio::select! {
+        result = pump(client_read, server_write, &active) => result,
+        result = pump(server_read, client_write, &active) => result,
+        () = idle => Err(io::ErrorKind::TimedOut.into()),
     }
 }
 
@@ -239,19 +275,58 @@ async fn serve(
     // already returned with the head. No retry of state-changing operations.
     timeout(IO_TIMEOUT, server.write_all(&head)).await??;
     drop(head);
-    let (cr, cw) = client.split();
-    let (sr, sw) = server.split();
-    // Match the one-request-per-connection browser contract of adk_proxy.py.
-    // End both directions promptly on tab disconnect, including idle SSE streams.
-    tokio::select! {
-        result = pump(cr,sw) => result,
-        result = pump(sr,cw) => result,
-    }
+    relay(client.split(), server.split()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{duplex, split},
+        time::sleep,
+    };
+
+    // These tests run on tokio's virtual clock, which skips the waiting.
+    #[tokio::test(start_paused = true)]
+    async fn one_way_streams_outlive_the_idle_limit() {
+        let (mut browser, client) = duplex(64);
+        let (server, mut upstream) = duplex(64);
+        let task = tokio::spawn(relay(split(client), split(server)));
+        for _ in 0..5 {
+            sleep(IDLE / 2).await;
+            upstream.write_all(b"event").await.unwrap();
+            let mut got = [0; 5];
+            browser.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"event");
+        }
+        drop(upstream);
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_download_continues_later() {
+        let (mut browser, client) = duplex(64);
+        let (server, mut upstream) = duplex(64);
+        let task = tokio::spawn(relay(split(client), split(server)));
+        let sender = tokio::spawn(async move { upstream.write_all(&[7; 100_000]).await });
+        sleep(IO_TIMEOUT * 20).await;
+        let mut got = vec![];
+        browser.read_to_end(&mut got).await.unwrap();
+        assert!(got.len() == 100_000 && got.iter().all(|b| *b == 7));
+        sender.await.unwrap().unwrap();
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_idle_in_both_directions_end() {
+        let (_browser, client) = duplex(64);
+        let (server, _upstream) = duplex(64);
+        let start = Instant::now();
+        let error = relay(split(client), split(server)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed().as_secs(), IDLE.as_secs());
+    }
+
     #[test]
     fn ports_are_local_and_isolated() {
         for addr in [

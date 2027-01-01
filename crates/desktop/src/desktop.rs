@@ -173,6 +173,14 @@ impl Desktop {
                 Err(error) => eprintln!("Notifications are unavailable: {error}"),
             }
         }
+        if let Some(problem) = crate::settings::problem() {
+            let notice = Notice {
+                title: "Agent Deck Preview 設定有問題".into(),
+                body: problem.into(),
+                session: None,
+            };
+            self.notify(&mut toaster, notice);
+        }
         let mut drawn = None;
         let mut code = 0;
         self.draw(&model, &mut drawn);
@@ -184,13 +192,15 @@ impl Desktop {
                     if request.ticket != switches.ticket {
                         continue;
                     }
+                    model.handle(Action::Settled, Instant::now());
                     if self.smoke.is_some() {
                         if confirmed {
                             println!("Watcher, notification click and session switch work");
+                            self.check_ports(request);
                         } else {
                             eprintln!("No in-page switch confirmation");
+                            let _ = self.sender.send(Message::Quit(1));
                         }
-                        let _ = self.sender.send(Message::Quit(i32::from(!confirmed)));
                     } else if !confirmed {
                         // Never replace a different session chosen during the wait.
                         if request.window.url().is_ok_and(|url| {
@@ -241,9 +251,13 @@ impl Desktop {
                         }
                     }
                     Effect::Show(target) => {
-                        if self.show(&target, &mut switches).is_err() {
+                        let asked = self.show(&target, &mut switches).unwrap_or_else(|_| {
                             crate::settings::log("could not open window");
                             eprintln!("Could not open the window");
+                            false
+                        });
+                        if !asked {
+                            model.handle(Action::Settled, Instant::now());
                         }
                     }
                 }
@@ -274,10 +288,12 @@ impl Desktop {
         }
     }
 
-    fn show(&self, target: &Target, switches: &mut Switches) -> tauri::Result<()> {
+    /// True if the open page was asked to switch and SwitchFinished will follow.
+    fn show(&self, target: &Target, switches: &mut Switches) -> tauri::Result<bool> {
         let Some(window) = self.app.get_webview_window(WINDOW) else {
-            return self.build_window(&target.url);
+            return self.build_window(&target.url).map(|()| false);
         };
+        let mut asked = false;
         let current = window.url()?;
         if current.origin() != target.url.origin() {
             switches.ticket += 1;
@@ -288,8 +304,8 @@ impl Desktop {
             })?;
         } else if target.session.is_some() {
             switches.ticket += 1;
-            if !target.proxy
-                || switches
+            asked = target.proxy
+                && switches
                     .queue
                     .send(Switch {
                         ticket: switches.ticket,
@@ -297,8 +313,8 @@ impl Desktop {
                         target: target.clone(),
                         before: current,
                     })
-                    .is_err()
-            {
+                    .is_ok();
+            if !asked {
                 window.navigate(target.url.clone())?;
             }
         }
@@ -307,7 +323,7 @@ impl Desktop {
             window.show()?;
             window.set_focus()?;
         }
-        Ok(())
+        Ok(asked)
     }
 
     fn build_window(&self, url: &Url) -> tauri::Result<()> {
@@ -357,6 +373,54 @@ impl Desktop {
                 }
             }
         }
+    }
+
+    /// Last part of the WSL smoke test: changed preferences follow the window to the direct port
+    /// and back, as they must when the proxy fails and returns.
+    fn check_ports(&self, request: Switch) {
+        let sender = self.sender.clone();
+        let (window, home) = (request.window, request.target.url);
+        let other = self
+            .ports
+            .iter()
+            .copied()
+            .find(|port| Some(*port) != home.port());
+        std::thread::spawn(move || {
+            // Report what the page sees through another preference, then change it.
+            let step = |url: &Url, seen: &str, next: &str| {
+                let port = url.port().unwrap_or_default();
+                let script = format!(
+                    "if (location.port === '{port}' && localStorage.getItem('adk.splitRatio') !== '{port}:{seen}') {{
+                        localStorage.setItem('adk.splitRatio', '{port}:' + localStorage.getItem('adk.pvWidth'))
+                        localStorage.setItem('adk.pvWidth', '{next}')
+                    }}"
+                );
+                let expected = format!("{port}:{seen}");
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    let _ = window.eval(&script);
+                    std::thread::sleep(Duration::from_millis(250));
+                    if crate::settings::saved("adk.splitRatio", &expected) {
+                        return crate::settings::saved("adk.pvWidth", next);
+                    }
+                }
+                false
+            };
+            let mut direct = home.clone();
+            let passed = direct.set_port(other).is_ok()
+                && other.is_some()
+                && step(&home, "527", "528")
+                && window.navigate(direct.clone()).is_ok()
+                && step(&direct, "528", "529")
+                && window.navigate(home.clone()).is_ok()
+                && step(&home, "529", "530");
+            if passed {
+                println!("Preferences follow the window between ports");
+            } else {
+                eprintln!("Preferences were lost between ports");
+            }
+            let _ = sender.send(Message::Quit(i32::from(!passed)));
+        });
     }
 
     /// Finish the fixture smoke test once all links went where they should.

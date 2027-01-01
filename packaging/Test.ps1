@@ -44,8 +44,41 @@ try {
     if (!$failed -or [IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'first') { throw 'Invalid upgrade changed the active version' }
     & $install -Sandbox -Rollback
     if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'second') { throw 'Lost rollback version' }
+    # An update that stops at a locked file must be repeatable, and keep the active version.
+    [IO.File]::WriteAllText((Join-Path $folder 'preview\index.html'), 'restored')
+    $slots = Join-Path $sandbox 'Programs\AgentDeckPreview'
+    $lock = [IO.File]::Open((Join-Path $slots 'A\WebView2Loader.dll'), 'Open', 'Read', 'Read')
+    $failed = $false
+    try { & $install -Sandbox } catch { $failed = $true } finally { $lock.Dispose() }
+    if (!$failed -or [IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'second') { throw 'Interrupted update changed the active version' }
+    $failed = $false
+    try { & $install -Sandbox -Rollback } catch { $failed = $_.Exception.Message -like 'Incomplete rollback version*' }
+    if (!$failed) { throw 'Rolled back to an incomplete version' }
+    [IO.File]::WriteAllText((Join-Path $folder 'adk-preview.exe'), 'third')
+    & $install -Sandbox
+    if ([IO.File]::ReadAllText($shell.CreateShortcut($menu).TargetPath) -ne 'third') { throw 'Could not repeat an interrupted update' }
+    # Killed while copying: no marker yet.
+    [IO.File]::Delete((Join-Path $slots 'B\.ready'))
+    [IO.File]::Delete((Join-Path $slots 'B\VERSION'))
+    & $install -Sandbox
+    if (![IO.File]::Exists((Join-Path $slots 'B\.ready'))) { throw 'Could not replace a partial copy' }
+    # Files of someone else are never deleted, with or without the marker.
+    $foreign = Join-Path $slots 'A\notes.txt'
+    [IO.File]::WriteAllText($foreign, 'mine')
+    $failed = $false
+    try { & $install -Sandbox } catch { $failed = $_.Exception.Message -like 'Unexpected files remain*' }
+    if (!$failed -or ![IO.File]::Exists($foreign)) { throw 'Foreign file was not protected' }
+    [IO.File]::Delete((Join-Path $slots 'A\.ready'))
+    $failed = $false
+    try { & $install -Sandbox } catch { $failed = $_.Exception.Message -like 'Unrecognized files*' }
+    if (!$failed -or ![IO.File]::Exists($foreign)) { throw 'Unmarked folder was not protected' }
+    [IO.File]::Delete($foreign)
     & $install -Sandbox -Uninstall
     if ((Test-Path $menu) -or (Test-Path $login) -or (Test-Path (Join-Path $sandbox 'Programs\AgentDeckPreview'))) { throw 'Removal failed' }
+    # Only one version was ever installed.
+    & $install -Sandbox
+    & $install -Sandbox -Uninstall
+    if (Test-Path $slots) { throw 'Removal of a single version failed' }
     Write-Output 'Package, install, update, startup, rollback and uninstall passed in sandbox.'
 } finally {
     $actual = (Resolve-Path -LiteralPath $temp).Path

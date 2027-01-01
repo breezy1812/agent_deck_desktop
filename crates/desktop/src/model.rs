@@ -9,6 +9,8 @@ pub enum Action {
     Update(Update),
     /// Show the window, on this session if given.
     Open(Option<String>),
+    /// The last Show needs no more waiting: the page switched, or was loaded directly.
+    Settled,
     TogglePause,
     TestNotice,
 }
@@ -70,6 +72,8 @@ pub struct Model {
     last_endpoint: Option<(u16, bool)>,
     /// An Open that arrived before the web UI. The outer None means nothing is waiting.
     pending: Option<Option<String>>,
+    /// Session that the open page was asked to show and has not confirmed.
+    switching: Option<String>,
 }
 
 const MENU_ROWS: usize = 15;
@@ -86,6 +90,7 @@ impl Model {
             web_error_shown: false,
             last_endpoint: None,
             pending: Some(None),
+            switching: None,
         }
     }
 
@@ -97,6 +102,10 @@ impl Model {
         match action {
             Action::Update(update) => self.update(update, now),
             Action::Open(session) => self.open(session),
+            Action::Settled => {
+                self.switching = None;
+                Vec::new()
+            }
             Action::TogglePause => {
                 self.tracker.paused = !self.tracker.paused;
                 Vec::new()
@@ -112,6 +121,9 @@ impl Model {
             Update::Event(Event::WebReady { port, mode }) if self.ports.contains(port) => {
                 let next = (*port, mode == "proxy");
                 let recovering = self.last_endpoint.is_some() && previous != Some(next);
+                if previous.is_some() && recovering {
+                    self.keep_switch();
+                }
                 self.web = Some(next);
                 self.last_endpoint = Some(next);
                 self.web_error = None;
@@ -154,6 +166,9 @@ impl Model {
             }
             _ => {}
         }
+        if self.web.is_none() {
+            self.keep_switch();
+        }
         if previous.is_some() && self.web != previous {
             effects.insert(0, Effect::CancelSwitch);
         }
@@ -175,7 +190,18 @@ impl Model {
                 None => notice("Agent Deck Preview", "Web 介面啟動中，好了會自動開啟視窗…"),
             }];
         };
+        // Only the proxy can ask a page to switch. Otherwise the page is simply loaded.
+        self.switching = session.clone().filter(|_| endpoint.1);
         vec![Effect::Show(self.target(endpoint, session))]
+    }
+
+    /// The page went away before it confirmed a switch. Open that session again on recovery.
+    fn keep_switch(&mut self) {
+        if let Some(session) = self.switching.take() {
+            if !matches!(self.pending, Some(Some(_))) {
+                self.pending = Some(Some(session));
+            }
+        }
     }
 
     fn target(&self, (port, proxy): (u16, bool), session: Option<String>) -> Target {
@@ -478,6 +504,43 @@ mod tests {
         assert!(!format!("{effects:?}").contains(TOKEN));
         assert!(matches!(feed(&mut m,"WEB READY 50001 proxy").as_slice(),
             [Effect::CancelSwitch, Effect::Recover(target)] if target.proxy));
+    }
+
+    #[test]
+    fn a_switch_interrupted_by_an_outage_is_repeated() {
+        for outage in ["LOG PROXY_DOWN exit", "WEB DOWN exit"] {
+            let mut m = model();
+            feed(&mut m, "WEB READY 50001 proxy");
+            open(&mut m, "build");
+            assert_eq!(feed(&mut m, outage), [Effect::CancelSwitch]);
+            let effects = feed(&mut m, "WEB READY 50001 proxy");
+            assert_eq!(shown(&effects).session.as_deref(), Some("build"));
+        }
+        // The endpoint may also change without a report that the old one went away.
+        let mut m = model();
+        feed(&mut m, "WEB READY 50001 proxy");
+        open(&mut m, "build");
+        assert!(matches!(feed(&mut m, "WEB READY 50002 direct").as_slice(),
+            [Effect::CancelSwitch, Effect::Show(t)] if t.session.as_deref() == Some("build")));
+    }
+
+    #[test]
+    fn a_finished_switch_is_not_repeated_after_an_outage() {
+        let mut m = model();
+        feed(&mut m, "WEB READY 50001 proxy");
+        open(&mut m, "build");
+        m.handle(Action::Settled, Instant::now());
+        feed(&mut m, "LOG PROXY_DOWN exit");
+        assert!(matches!(
+            feed(&mut m, "WEB READY 50001 proxy").as_slice(),
+            [Effect::Recover(_)]
+        ));
+        // A click during the outage is newer than the interrupted switch.
+        open(&mut m, "build");
+        feed(&mut m, "LOG PROXY_DOWN exit");
+        open(&mut m, "review");
+        let effects = feed(&mut m, "WEB READY 50001 proxy");
+        assert_eq!(shown(&effects).session.as_deref(), Some("review"));
     }
 
     #[test]

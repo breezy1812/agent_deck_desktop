@@ -1,17 +1,22 @@
 // Main page only. Session ids, credentials, search history and paths stay in this origin.
-((ports, keys, saved) => {
+// Runs once with the preferences known when the window was built (install = true), and once more
+// with the latest ones after a page saved some. `snapshot.port` is the page that saved them.
+((ports, keys, snapshot, install) => {
   if (window !== window.top || location.protocol !== 'http:' || location.hostname !== '127.0.0.1' ||
       !ports.includes(Number(location.port)) || !/^\/(?:[sg]\/.*)?$/.test(location.pathname)) return
   try {
     const store = localStorage
-    // A reload of this same window already has newer settings than the startup snapshot.
-    if (!sessionStorage.getItem('preview.restored')) {
+    // Each port has its own storage. This one is at least as new as a snapshot that it saved
+    // itself or has already taken over, for example before a reload.
+    const restored = Number(sessionStorage.getItem('preview.restored') || 0)
+    if (snapshot.serial > restored && snapshot.port !== Number(location.port)) {
       for (const key of keys) {
-        if (typeof saved[key] === 'string') store.setItem(key, saved[key])
+        if (typeof snapshot.prefs[key] === 'string') store.setItem(key, snapshot.prefs[key])
         else store.removeItem(key)
       }
-      sessionStorage.setItem('preview.restored', '1')
+      sessionStorage.setItem('preview.restored', String(snapshot.serial))
     }
+    if (!install) return
     let timer
     function save() {
       clearTimeout(timer)
